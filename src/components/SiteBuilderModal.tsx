@@ -1,0 +1,663 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Code2,
+  Film,
+  Loader2,
+  LogIn,
+  Monitor,
+  Smartphone,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { createCloudSite, updateCloudSite } from '../lib/sitesStore';
+import type { HostedSite, HostedVideo, SiteCategory, SiteTemplate } from '../types';
+
+interface SiteBuilderModalProps {
+  initialSite?: HostedSite | null;
+  initialTemplate?: SiteTemplate | null;
+  initialVideoEmbed?: HostedVideo | null;
+  initialPrompt?: string;
+  user: User | null;
+  onSignIn: () => Promise<User | null>;
+  videos: HostedVideo[];
+  onClose: () => void;
+  onSaved: (site: HostedSite) => void;
+}
+
+const DEFAULT_HTML = `<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Min nya webbsida</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #F8F9FA; color: #111827; line-height: 1.6; padding: 64px 24px; }
+    .wrap { max-width: 720px; margin: 0 auto; background: #FFFFFF; padding: 48px; border-radius: 12px; border: 1px solid #E5E7EB; }
+    h1 { font-size: 36px; letter-spacing: -0.025em; margin-bottom: 14px; line-height: 1.1; }
+    p { color: #4B5563; font-size: 17px; margin-bottom: 24px; }
+    a { display: inline-block; background: #1D4ED8; color: #FFF; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Välkommen till min webbsida</h1>
+    <p>Denna sida hostas helt gratis med NordVärd. Redigera koden till vänster eller använd AI-assistenten för att skapa en ny layout.</p>
+    <a href="mailto:hej@exempel.se">Kontakta mig</a>
+  </div>
+</body>
+</html>`;
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/å/g, 'a')
+    .replace(/ä/g, 'a')
+    .replace(/ö/g, 'o')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 62);
+}
+
+const CATEGORIES: SiteCategory[] = ['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt'];
+
+export function SiteBuilderModal({
+  initialSite,
+  initialTemplate,
+  initialVideoEmbed,
+  initialPrompt,
+  user,
+  onSignIn,
+  videos,
+  onClose,
+  onSaved,
+}: SiteBuilderModalProps) {
+  const isEditing = Boolean(initialSite && initialSite.ownerId);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const autoRanRef = useRef(false);
+
+  const [mode, setMode] = useState<'ai' | 'code'>(
+    initialSite || initialTemplate || initialVideoEmbed ? 'code' : 'ai'
+  );
+  const [title, setTitle] = useState(
+    initialSite?.title || initialTemplate?.title || initialVideoEmbed?.title || ''
+  );
+  const [slug, setSlug] = useState(
+    initialSite?.slug ||
+      initialTemplate?.slugSuggestion ||
+      (initialVideoEmbed ? slugify(initialVideoEmbed.title) : '')
+  );
+  const [slugTouched, setSlugTouched] = useState(Boolean(isEditing));
+  const [description, setDescription] = useState(
+    initialSite?.description ||
+      initialTemplate?.description ||
+      (initialVideoEmbed ? `Videosida för ${initialVideoEmbed.title}.` : '')
+  );
+  const [category, setCategory] = useState<SiteCategory>(
+    initialSite?.category || initialTemplate?.category || 'Företag'
+  );
+  const [html, setHtml] = useState(() => {
+    const base = initialSite?.html || initialTemplate?.html || DEFAULT_HTML;
+    if (!initialVideoEmbed) return base;
+    const snippet = `\n<section style="max-width:960px;margin:40px auto;padding:0 24px;">\n  <video src="${initialVideoEmbed.url}" controls playsinline style="width:100%;border-radius:10px;background:#0F172A;display:block;"></video>\n</section>\n`;
+    return base.includes('</body>') ? base.replace('</body>', `${snippet}</body>`) : `${base}${snippet}`;
+  });
+  const [thumbnailUrl] = useState(
+    initialSite?.thumbnailUrl || initialTemplate?.thumbnailUrl || undefined
+  );
+
+  // AI Builder controls
+  const [aiPrompt, setAiPrompt] = useState(initialPrompt || '');
+  const [aiStyle, setAiStyle] = useState<'light' | 'warm' | 'dark'>('light');
+  const [isGenerating, setIsGenerating] = useState(false);
+
+  // Preview & save states
+  const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [selectedVideoId, setSelectedVideoId] = useState(initialVideoEmbed?.id || '');
+  const [isSaving, setIsSaving] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const handleTitleChange = (value: string) => {
+    setTitle(value);
+    if (!slugTouched && !isEditing) {
+      setSlug(slugify(value));
+    }
+  };
+
+  const runAiGeneration = async (promptText: string) => {
+    if (promptText.trim().length < 6) {
+      setError('Beskriv vad du vill ha på webbsidan med minst några ord.');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setIsGenerating(true);
+    try {
+      const res = await fetch('/api/ai/generate-site', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: promptText.trim(), style: aiStyle }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Kunde inte generera webbsidan.');
+      }
+      setTitle(data.title || title || 'Min nya webbsida');
+      if (!isEditing && !slugTouched) {
+        setSlug(slugify(data.slug || data.title || 'ny-sida'));
+      }
+      setDescription(data.description || '');
+      if (CATEGORIES.includes(data.category)) {
+        setCategory(data.category);
+      }
+      setHtml(data.html);
+      setNotice('AI har skapat din webbsida. Granska den till höger och klicka på Publicera gratis.');
+      setMode('code');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Något gick fel vid AI-genereringen.');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // Auto-generate when user submitted a prompt directly from the homepage
+  useEffect(() => {
+    if (initialPrompt && initialPrompt.trim().length >= 6 && !autoRanRef.current) {
+      autoRanRef.current = true;
+      runAiGeneration(initialPrompt);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPrompt]);
+
+  const handleUploadHtml = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    if (file.size > 750_000) {
+      setError('HTML-filen får vara max 750 KB för permanent molnlagring.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      if (!content.trim()) {
+        setError('Filen verkar vara tom.');
+        return;
+      }
+      setHtml(content);
+      if (!title.trim()) {
+        const baseName = file.name.replace(/\.html?$/i, '');
+        setTitle(baseName);
+        if (!isEditing && !slugTouched) {
+          setSlug(slugify(baseName));
+        }
+      }
+      setNotice(`Laddade in ${file.name}.`);
+      setError(null);
+      setMode('code');
+    };
+    reader.readAsText(file, 'utf-8');
+    event.target.value = '';
+  };
+
+  const handleInsertVideo = () => {
+    const video = videos.find((v) => v.id === selectedVideoId);
+    if (!video) return;
+    const snippet = `\n<section style="max-width:960px;margin:40px auto;padding:0 24px;">\n  <video src="${video.url}" controls playsinline style="width:100%;border-radius:10px;background:#0F172A;display:block;"></video>\n</section>\n`;
+    if (html.includes('</body>')) {
+      setHtml(html.replace('</body>', `${snippet}</body>`));
+    } else {
+      setHtml(`${html}${snippet}`);
+    }
+    setNotice(`Videon "${video.title}" infogades i webbsidan.`);
+  };
+
+  const handleSignInClick = async () => {
+    setIsSigningIn(true);
+    setError(null);
+    try {
+      await onSignIn();
+    } catch {
+      setError('Inloggningen avbröts eller misslyckades.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handlePublish = async () => {
+    const cleanTitle = title.trim();
+    const cleanSlug = slugify(slug || cleanTitle);
+    if (!cleanTitle) {
+      setError('Ange en titel för webbsidan.');
+      return;
+    }
+    if (!cleanSlug || cleanSlug.length < 2) {
+      setError('Ange en giltig adress (minst 2 tecken, a–z, 0–9, bindestreck).');
+      return;
+    }
+    if (!user) {
+      setError('Logga in med Google först för att spara och hosta webbsidan permanent i molnet.');
+      return;
+    }
+
+    setError(null);
+    setIsSaving(true);
+    try {
+      if (isEditing && initialSite) {
+        await updateCloudSite(initialSite.slug, {
+          title: cleanTitle,
+          description: description.trim(),
+          category,
+          html,
+        });
+        onSaved({
+          ...initialSite,
+          title: cleanTitle,
+          description: description.trim(),
+          category,
+          html,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        const created = await createCloudSite({
+          slug: cleanSlug,
+          title: cleanTitle,
+          description: description.trim(),
+          category,
+          html,
+          thumbnailUrl,
+          isPublic: true,
+        });
+        onSaved(created);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Kunde inte publicera sidan.';
+      setError(msg.startsWith('{') ? 'Behörighet nekades eller anslutningen misslyckades.' : msg);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={isEditing ? 'Redigera webbsida' : 'Skapa ny webbsida'}
+    >
+      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-[1360px] h-[94vh] flex flex-col overflow-hidden shadow-xl">
+        {/* Top bar */}
+        <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            <h2 className="font-display text-base font-semibold text-slate-900 whitespace-nowrap truncate">
+              {isEditing ? `Redigera: ${initialSite?.title}` : 'Skapa och hosta gratis webbsida'}
+            </h2>
+            <div className="hidden sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+              <button
+                type="button"
+                onClick={() => setMode('ai')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded cursor-pointer whitespace-nowrap ${
+                  mode === 'ai' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                Bygg med AI
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('code')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded cursor-pointer whitespace-nowrap ${
+                  mode === 'code' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                HTML & Inställningar
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {!user ? (
+              <button
+                type="button"
+                onClick={handleSignInClick}
+                disabled={isSigningIn}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                {isSigningIn ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <LogIn className="w-4 h-4" />
+                )}
+                Logga in för att publicera
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handlePublish}
+                disabled={isSaving || isGenerating}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                {isSaving ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                {isEditing ? 'Spara ändringar' : 'Publicera i molnet'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
+              aria-label="Stäng"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Status feedback */}
+        {(error || notice) && (
+          <div
+            className={`px-5 py-2 text-xs font-medium border-b ${
+              error
+                ? 'bg-red-50 text-red-800 border-red-200'
+                : 'bg-blue-50 text-blue-900 border-blue-200'
+            }`}
+          >
+            {error || notice}
+          </div>
+        )}
+
+        {/* Main split workspace */}
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+          {/* Left editor panel */}
+          <div className="lg:col-span-5 border-r border-slate-200 flex flex-col min-h-0 overflow-y-auto p-5 space-y-5 bg-white">
+            <div className="flex sm:hidden items-center gap-1 p-1 bg-slate-100 rounded-md">
+              <button
+                type="button"
+                onClick={() => setMode('ai')}
+                className={`flex-1 py-1.5 text-xs font-medium rounded cursor-pointer ${
+                  mode === 'ai' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                Bygg med AI
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('code')}
+                className={`flex-1 py-1.5 text-xs font-medium rounded cursor-pointer ${
+                  mode === 'code' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                HTML & Inställningar
+              </button>
+            </div>
+
+            {mode === 'ai' ? (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-900 mb-1.5">
+                    Beskriv webbsidan du vill skapa
+                  </label>
+                  <textarea
+                    value={aiPrompt}
+                    onChange={(e) => setAiPrompt(e.target.value)}
+                    rows={5}
+                    placeholder="T.ex. En stilren hemsida för en elbilsmekaniker i Uppsala med tydlig prislista, öppettider, garanti och kontaktuppgifter..."
+                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#1D4ED8] resize-none"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-sm font-medium text-slate-900 mb-2">
+                    Visuell stil
+                  </span>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'light', label: 'Ljus nordisk' },
+                      { id: 'warm', label: 'Varm sten' },
+                      { id: 'dark', label: 'Mörk skifer' },
+                    ].map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setAiStyle(item.id as 'light' | 'warm' | 'dark')}
+                        className={`px-3 py-2 text-xs font-medium rounded-md border cursor-pointer ${
+                          aiStyle === item.id
+                            ? 'border-[#1D4ED8] bg-blue-50 text-[#1E3A8A]'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => runAiGeneration(aiPrompt)}
+                  disabled={isGenerating}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-60"
+                >
+                  {isGenerating ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Skapar webbsida med AI...
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="w-4 h-4" />
+                      Generera webbsida
+                    </>
+                  )}
+                </button>
+
+                <div className="pt-4 border-t border-slate-200">
+                  <div className="text-xs text-slate-500 mb-2.5">
+                    Har du redan en färdig HTML-fil?
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".html,.htm,text/html"
+                    onChange={handleUploadHtml}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Ladda upp HTML-fil
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4 flex-1 flex flex-col">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Sidtitel
+                    </label>
+                    <input
+                      type="text"
+                      value={title}
+                      onChange={(e) => handleTitleChange(e.target.value)}
+                      placeholder="Mitt företag"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Kategori
+                    </label>
+                    <select
+                      value={category}
+                      onChange={(e) => setCategory(e.target.value as SiteCategory)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:border-[#1D4ED8]"
+                    >
+                      {CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Webbadress (permanent molnlänk)
+                  </label>
+                  <div className="flex items-center border border-slate-300 rounded-md overflow-hidden focus-within:border-[#1D4ED8]">
+                    <span className="px-3 py-2 text-xs font-mono text-slate-500 bg-slate-50 border-r border-slate-200 whitespace-nowrap">
+                      /s/
+                    </span>
+                    <input
+                      type="text"
+                      value={slug}
+                      disabled={isEditing}
+                      onChange={(e) => {
+                        setSlugTouched(true);
+                        setSlug(slugify(e.target.value));
+                      }}
+                      placeholder="mitt-foretag"
+                      className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Kort beskrivning
+                  </label>
+                  <input
+                    type="text"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="En kort mening om vad sidan handlar om"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+
+                {videos.length > 0 && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-md">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 mb-2">
+                      <Film className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                      Infoga sparad video från videostudion
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={selectedVideoId}
+                        onChange={(e) => setSelectedVideoId(e.target.value)}
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none"
+                      >
+                        <option value="">Välj video...</option>
+                        {videos.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.title} ({v.aspectRatio})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedVideoId}
+                        onClick={handleInsertVideo}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                      >
+                        Infoga
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex-1 flex flex-col min-h-[220px]">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-medium text-slate-700">HTML & CSS-kod</label>
+                    <div>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".html,.htm,text/html"
+                        onChange={handleUploadHtml}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="text-xs text-[#1D4ED8] hover:underline cursor-pointer"
+                      >
+                        Ladda upp fil
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    value={html}
+                    onChange={(e) => setHtml(e.target.value)}
+                    spellCheck={false}
+                    className="flex-1 w-full p-3 font-mono text-xs leading-relaxed bg-slate-950 text-slate-100 rounded-md border border-slate-800 focus:outline-none focus:border-[#1D4ED8] resize-none"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right live preview panel */}
+          <div className="lg:col-span-7 bg-slate-100 flex flex-col min-h-[300px]">
+            <div className="px-4 py-2.5 bg-white border-b border-slate-200 flex items-center justify-between">
+              <span className="text-xs font-mono text-slate-500 truncate">
+                Förhandsgranskning · /s/{slug || 'ny-sida'}
+              </span>
+              <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded">
+                <button
+                  type="button"
+                  onClick={() => setViewport('desktop')}
+                  className={`p-1 rounded cursor-pointer ${
+                    viewport === 'desktop' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
+                  }`}
+                  title="Datorvy"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewport('mobile')}
+                  className={`p-1 rounded cursor-pointer ${
+                    viewport === 'mobile' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
+                  }`}
+                  title="Mobilvy"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 p-4 flex items-center justify-center overflow-auto">
+              <div
+                className={`bg-white border border-slate-200 rounded-lg overflow-hidden h-full transition-all duration-200 ${
+                  viewport === 'mobile' ? 'w-[375px] max-w-full' : 'w-full'
+                }`}
+              >
+                <iframe
+                  title="Direktvisning av webbsida"
+                  srcDoc={html}
+                  sandbox=""
+                  className="w-full h-full border-0 bg-white"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

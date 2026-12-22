@@ -1,0 +1,1053 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { GoogleGenAI } from '@google/genai';
+import { createServer as createViteServer } from 'vite';
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Data storage anchored inside workspace ./data with strict boundary checks
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const VIDEOS_DIR = path.resolve(DATA_DIR, 'videos');
+const SITES_FILE = path.resolve(DATA_DIR, 'sites.json');
+const VIDEOS_FILE = path.resolve(DATA_DIR, 'videos.json');
+
+fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+
+// Shared server-side Gemini client (text & structured JSON)
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+// Dedicated v1beta client for Omni Flash video generation (300s timeout)
+const mediaBetaAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    timeout: 300_000,
+    headers: { 'User-Agent': 'aistudio-build' },
+  },
+});
+
+const VALID_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?$/;
+const RESERVED_SLUGS = new Set(['api', 's', 'v', 'assets', 'src', 'node_modules', 'admin', 'login']);
+const ALLOWED_CATEGORIES = new Set(['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt']);
+const ALLOWED_STYLES = new Set(['nordic', 'editorial_dark', 'architect', 'cobalt_studio']);
+const MAX_HTML_BYTES = 1_500_000;
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+
+interface StoredSite {
+  slug: string;
+  title: string;
+  description: string;
+  category: string;
+  html: string;
+  views: number;
+  createdAt: string;
+  updatedAt: string;
+  thumbnailUrl?: string;
+}
+
+interface StoredVideo {
+  id: string;
+  title: string;
+  prompt: string;
+  aspectRatio: '16:9' | '9:16';
+  durationSec: number;
+  style: string;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  createdAt: string;
+  url: string;
+}
+
+function normalizeSlug(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .toLowerCase()
+    .trim()
+    .replace(/å/g, 'a')
+    .replace(/ä/g, 'a')
+    .replace(/ö/g, 'o')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 62);
+}
+
+function isSafeResolvedPath(baseDir: string, targetPath: string): boolean {
+  const resolved = path.resolve(targetPath);
+  return resolved.startsWith(baseDir + path.sep);
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  if (!isSafeResolvedPath(DATA_DIR, filePath)) {
+    throw new Error('Ogiltig filsökväg.');
+  }
+  const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function buildSeededSites(): StoredSite[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      slug: 'nordisk-form',
+      title: 'Nordisk Form',
+      description: 'Arkitektkontor med fokus på kalksten, ek och stilla rum i Stockholm och på Gotland.',
+      category: 'Portfölj',
+      views: 184,
+      createdAt: now,
+      updatedAt: now,
+      thumbnailUrl: '/src/assets/images/template_portfolio_1797932244817.jpg',
+      html: `<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nordisk Form — Arkitektur & Inredning</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'DM Sans', sans-serif; background: #FAFAF9; color: #1C1917; line-height: 1.65; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 28px 0; border-bottom: 1px solid #E7E5E4; }
+    .brand { font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; font-size: 18px; letter-spacing: -0.02em; text-decoration: none; color: #1C1917; }
+    nav a { margin-left: 28px; text-decoration: none; color: #57534E; font-size: 14px; font-weight: 500; }
+    .hero { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 48px; align-items: center; padding: 72px 0; }
+    h1 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: clamp(34px, 4.5vw, 54px); line-height: 1.08; letter-spacing: -0.03em; margin-bottom: 20px; }
+    .lead { font-size: 17px; color: #57534E; max-width: 460px; margin-bottom: 32px; }
+    .btn { display: inline-block; background: #1C1917; color: #FAFAF9; padding: 13px 26px; text-decoration: none; font-size: 14px; font-weight: 500; border-radius: 6px; }
+    .hero img { width: 100%; aspect-ratio: 4/3; object-fit: cover; border-radius: 8px; }
+    .projects { padding: 64px 0; border-top: 1px solid #E7E5E4; }
+    .projects h2 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 26px; margin-bottom: 36px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+    .item { border-top: 1px solid #D6D3D1; padding-top: 18px; }
+    .meta { font-size: 12px; color: #78716C; margin-bottom: 8px; }
+    .item h3 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 18px; margin-bottom: 8px; }
+    .item p { font-size: 14px; color: #57534E; }
+    footer { padding: 48px 0; border-top: 1px solid #E7E5E4; display: flex; justify-content: space-between; font-size: 14px; color: #78716C; }
+    @media (max-width: 760px) { .hero, .grid { grid-template-columns: 1fr; } footer { flex-direction: column; gap: 10px; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="#">Nordisk Form</a>
+      <nav><a href="#projekt">Projekt</a><a href="#kontakt">Kontakt</a></nav>
+    </header>
+    <section class="hero">
+      <div>
+        <h1>Tidlös arkitektur formad av ljus och natursten.</h1>
+        <p class="lead">Vi ritar bostäder, ateljéer och publika rum med fokus på kalksten, obehandlad ek och stillhet som håller i generationer.</p>
+        <a class="btn" href="#kontakt">Boka ett samtal</a>
+      </div>
+      <img src="/src/assets/images/template_portfolio_1797932244817.jpg" alt="Arkitektbord med kalkstensprover och skisser" />
+    </section>
+    <section class="projects" id="projekt">
+      <h2>Utvalda uppdrag</h2>
+      <div class="grid">
+        <div class="item"><div class="meta">Gotland · 2026</div><h3>Villa Östervik</h3><p>Enplanshus i lokal kalksten med genomsikt mot Östersjön och platsbyggd furuinredning.</p></div>
+        <div class="item"><div class="meta">Stockholm · 2025</div><h3>Galleri Nybro</h3><p>Varsam ombyggnad av en sekelskifteslokal till utställningsrum med filtrerat dagsljus.</p></div>
+        <div class="item"><div class="meta">Göteborg · 2025</div><h3>Ateljé Klippan</h3><p>Kompakt arbetsstudio för keramik och textil där akustikputs och ask möter havsljuset.</p></div>
+      </div>
+    </section>
+    <footer id="kontakt"><span>Nordisk Form AB · Skeppsbron 18, Stockholm</span><span>hej@nordiskform.se</span></footer>
+  </div>
+</body>
+</html>`,
+    },
+    {
+      slug: 'kaffe-haga',
+      title: 'Kaffe Haga',
+      description: 'Specialkafferosteri och bageri i centrala Göteborg med veckans bryggmeny och öppettider.',
+      category: 'Restaurang',
+      views: 312,
+      createdAt: now,
+      updatedAt: now,
+      thumbnailUrl: '/src/assets/images/template_cafe_1797932243418.jpg',
+      html: `<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kaffe Haga — Rosteri & Kaffebar</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'DM Sans', sans-serif; background: #FDFCFB; color: #1F2421; line-height: 1.65; }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 0 28px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 26px 0; border-bottom: 1px solid #EAE7E1; }
+    .logo { font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; font-size: 19px; color: #1F2421; text-decoration: none; }
+    nav a { margin-left: 24px; text-decoration: none; color: #5C605D; font-size: 14px; font-weight: 500; }
+    .hero { padding: 56px 0 48px; }
+    .hero img { width: 100%; max-height: 460px; object-fit: cover; border-radius: 10px; margin-bottom: 36px; }
+    h1 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: clamp(32px, 4vw, 48px); letter-spacing: -0.025em; line-height: 1.1; margin-bottom: 14px; max-width: 680px; }
+    .sub { font-size: 17px; color: #5C605D; max-width: 560px; }
+    .menu { padding: 52px 0; border-top: 1px solid #EAE7E1; display: grid; grid-template-columns: 1fr 1fr; gap: 56px; }
+    h2 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 22px; margin-bottom: 24px; }
+    .row { display: flex; justify-content: space-between; padding: 14px 0; border-bottom: 1px solid #F0EDE8; font-size: 15px; }
+    .price { font-variant-numeric: tabular-nums; color: #4A4D4B; font-weight: 500; }
+    .desc { font-size: 13px; color: #757875; display: block; margin-top: 2px; }
+    .visit { background: #F5F3EF; padding: 36px; border-radius: 10px; margin: 24px 0 64px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 24px; }
+    .visit strong { display: block; font-family: 'Plus Jakarta Sans', sans-serif; margin-bottom: 4px; }
+    @media (max-width: 720px) { .menu { grid-template-columns: 1fr; gap: 36px; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header><a class="logo" href="#">Kaffe Haga</a><nav><a href="#meny">Meny</a><a href="#besok">Hitta hit</a></nav></header>
+    <section class="hero">
+      <img src="/src/assets/images/template_cafe_1797932243418.jpg" alt="Handbryggt kaffe på ljus askbänk i Haga" />
+      <h1>Ljusrostat specialkaffe och nybakad kardemummabulle varje morgon.</h1>
+      <p class="sub">Sedan 2019 rostar vi små partier från kooperativ i Etiopien, Kenya och Colombia — serverade i handdrejad keramik mitt i Haga.</p>
+    </section>
+    <section class="menu" id="meny">
+      <div>
+        <h2>Brygg & Espresso</h2>
+        <div class="row"><div>Handbryggd V60<span class="desc">Veckans enskilda gårdslott</span></div><span class="price">54 kr</span></div>
+        <div class="row"><div>Cortado<span class="desc">Dubbel espresso med ekologisk mjölk</span></div><span class="price">46 kr</span></div>
+        <div class="row"><div>Cappuccino<span class="desc">Serveras med havre eller komjölk</span></div><span class="price">49 kr</span></div>
+      </div>
+      <div>
+        <h2>Från bageriet</h2>
+        <div class="row"><div>Kardemummabulle<span class="desc">Surdeg, nymortlad grön kardemumma</span></div><span class="price">42 kr</span></div>
+        <div class="row"><div>Surdegsfralla<span class="desc">Västerbottensost och smörgåskrasse</span></div><span class="price">68 kr</span></div>
+        <div class="row"><div>Mandelcroissant<span class="desc">Bakad på svenskt kultursmör</span></div><span class="price">48 kr</span></div>
+      </div>
+    </section>
+    <section class="visit" id="besok">
+      <div><strong>Adress</strong>Haga Nygata 14, 413 01 Göteborg</div>
+      <div><strong>Vardagar</strong>07:30 – 17:30</div>
+      <div><strong>Helger</strong>09:00 – 16:30</div>
+    </section>
+  </div>
+</body>
+</html>`,
+    },
+    {
+      slug: 'studio-solvik',
+      title: 'Studio Solvik',
+      description: 'Digital designbyrå och filmstudio i Malmö som bygger webbplatser och lanseringsfilm.',
+      category: 'Företag',
+      views: 97,
+      createdAt: now,
+      updatedAt: now,
+      thumbnailUrl: '/src/assets/images/template_agency_1797932244907.jpg',
+      html: `<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Studio Solvik — Varumärke & Rörligt</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'DM Sans', sans-serif; background: #FFFFFF; color: #0F172A; line-height: 1.6; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 32px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 26px 0; border-bottom: 1px solid #E2E8F0; }
+    .brand { font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; font-size: 18px; color: #0F172A; text-decoration: none; }
+    nav a { margin-left: 28px; color: #475569; text-decoration: none; font-size: 14px; font-weight: 500; }
+    .hero { padding: 72px 0 56px; display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: center; }
+    h1 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: clamp(34px, 4.2vw, 52px); line-height: 1.08; letter-spacing: -0.03em; margin-bottom: 20px; }
+    .lead { font-size: 17px; color: #475569; margin-bottom: 30px; }
+    .cta { display: inline-block; background: #1D4ED8; color: #FFFFFF; padding: 12px 24px; border-radius: 6px; text-decoration: none; font-weight: 500; font-size: 14px; }
+    .hero img { width: 100%; aspect-ratio: 4/3; object-fit: cover; border-radius: 8px; }
+    .services { padding: 64px 0; border-top: 1px solid #E2E8F0; }
+    .services h2 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 28px; margin-bottom: 36px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; }
+    .card { padding-top: 20px; border-top: 1px solid #CBD5E1; }
+    .num { font-size: 13px; color: #1D4ED8; font-weight: 600; margin-bottom: 10px; }
+    .card h3 { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 19px; margin-bottom: 10px; }
+    .card p { font-size: 15px; color: #475569; }
+    footer { padding: 44px 0; border-top: 1px solid #E2E8F0; display: flex; justify-content: space-between; font-size: 14px; color: #64748B; }
+    @media (max-width: 760px) { .hero, .grid { grid-template-columns: 1fr; } footer { flex-direction: column; gap: 8px; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header><a class="brand" href="#">Studio Solvik</a><nav><a href="#tjanster">Tjänster</a><a href="#kontakt">Kontakt</a></nav></header>
+    <section class="hero">
+      <div>
+        <h1>Digitala produkter och film som gör komplicerat enkelt.</h1>
+        <p class="lead">Vi hjälper nordiska teknikbolag och industriföretag att bygga tydliga webbsidor, identiteter och lanseringsfilmer utan onödigt brus.</p>
+        <a class="cta" href="#kontakt">Kontakta studion</a>
+      </div>
+      <img src="/src/assets/images/template_agency_1797932244907.jpg" alt="Ljus skandinavisk studio med ekbänk" />
+    </section>
+    <section class="services" id="tjanster">
+      <h2>Vad vi levererar</h2>
+      <div class="grid">
+        <div class="card"><div class="num">01</div><h3>Webb & Produktdesign</h3><p>Från första skiss till snabba, tillgängliga webbsidor som fungerar på alla skärmar.</p></div>
+        <div class="card"><div class="num">02</div><h3>Visuell identitet</h3><p>Typografi, färgpaletter och riktlinjer som ger ert företag ett igenkännbart uttryck.</p></div>
+        <div class="card"><div class="num">03</div><h3>Kortfilm & Motion</h3><p>Skarpa produktvideos och animerade presentationer redo för både webb och sociala kanaler.</p></div>
+      </div>
+    </section>
+    <footer id="kontakt"><span>Studio Solvik AB · Malmö</span><span>info@studiosolvik.se</span></footer>
+  </div>
+</body>
+</html>`,
+    },
+  ];
+}
+
+function readSites(): StoredSite[] {
+  try {
+    if (!fs.existsSync(SITES_FILE)) {
+      const seeded = buildSeededSites();
+      atomicWriteJson(SITES_FILE, seeded);
+      return seeded;
+    }
+    const raw = fs.readFileSync(SITES_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function readVideos(): StoredVideo[] {
+  try {
+    if (!fs.existsSync(VIDEOS_FILE)) {
+      atomicWriteJson(VIDEOS_FILE, []);
+      return [];
+    }
+    const raw = fs.readFileSync(VIDEOS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function getGeminiErrorMessage(err: unknown): { status: number; message: string } {
+  const e = err as { status?: number; message?: string };
+  const msg = e?.message || 'Ett oväntat fel uppstod vid AI-anropet.';
+  if (!process.env.GEMINI_API_KEY) {
+    return {
+      status: 503,
+      message: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+    };
+  }
+  if (e?.status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      message: 'API-nyckeln kunde inte verifieras. Kontrollera inställningarna i Settings > Secrets.',
+    };
+  }
+  if (e?.status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'Tillfällig kvotgräns nådd för AI-tjänsten. Vänta en stund och försök igen.',
+    };
+  }
+  return { status: 500, message: msg };
+}
+
+function extractHtmlBlock(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:html)?\s*([\s\S]*?)\s*```/i);
+  if (fenced?.[1]) {
+    return fenced[1].trim();
+  }
+  return trimmed;
+}
+
+function safeBaseName(id: string, ext: string): string {
+  const cleanId = id.replace(/[^a-z0-9-]/g, '');
+  const cleanExt = ext === '.mp4' ? '.mp4' : '.webm';
+  return `${cleanId}${cleanExt}`;
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Raw body handler strictly for binary video uploads
+  app.use('/api/videos', express.json({ limit: '35mb' }));
+  app.use(express.json({ limit: '4mb' }));
+
+  // ── Free Website Hosting API ──────────────────────────────────────────────
+  app.get('/api/sites', (_req: Request, res: Response) => {
+    const sites = readSites().sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+    res.json({ sites });
+  });
+
+  app.get('/api/sites/:slug', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    if (!VALID_SLUG_RE.test(slug)) {
+      res.status(400).json({ error: 'Ogiltig sidaddress.' });
+      return;
+    }
+    const site = readSites().find((s) => s.slug === slug);
+    if (!site) {
+      res.status(404).json({ error: 'Webbsidan hittades inte.' });
+      return;
+    }
+    res.json({ site });
+  });
+
+  app.post('/api/sites', (req: Request, res: Response) => {
+    const { title, slug: rawSlug, description, category, html, thumbnailUrl } = req.body ?? {};
+    const slug = normalizeSlug(rawSlug || title);
+    if (!slug || !VALID_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) {
+      res.status(400).json({
+        error: 'Ogiltigt webbadressnamn. Använd endast a–z, 0–9 och bindestreck (minst 2 tecken).',
+      });
+      return;
+    }
+    if (typeof title !== 'string' || !title.trim() || title.trim().length > 100) {
+      res.status(400).json({ error: 'Ange en sidtitel (1–100 tecken).' });
+      return;
+    }
+    if (typeof html !== 'string' || !html.trim()) {
+      res.status(400).json({ error: 'Webbsidan måste innehålla HTML-kod.' });
+      return;
+    }
+    if (Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {
+      res.status(413).json({ error: 'HTML-filen får vara max 1,5 MB.' });
+      return;
+    }
+
+    const sites = readSites();
+    const existingIdx = sites.findIndex((s) => s.slug === slug);
+    if (existingIdx !== -1) {
+      res.status(409).json({
+        error: `Adressen /s/${slug} används redan. Välj ett annat namn eller redigera den befintliga sidan.`,
+      });
+      return;
+    }
+
+    const safeThumb =
+      typeof thumbnailUrl === 'string' && thumbnailUrl.startsWith('/src/assets/images/')
+        ? thumbnailUrl
+        : undefined;
+
+    const now = new Date().toISOString();
+    const newSite: StoredSite = {
+      slug,
+      title: title.trim(),
+      description: typeof description === 'string' ? description.trim().slice(0, 260) : '',
+      category: typeof category === 'string' && ALLOWED_CATEGORIES.has(category) ? category : 'Övrigt',
+      html,
+      views: 0,
+      createdAt: now,
+      updatedAt: now,
+      thumbnailUrl: safeThumb,
+    };
+
+    sites.unshift(newSite);
+    atomicWriteJson(SITES_FILE, sites);
+    res.status(201).json({ site: newSite });
+  });
+
+  app.put('/api/sites/:slug', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    if (!VALID_SLUG_RE.test(slug)) {
+      res.status(400).json({ error: 'Ogiltig sidaddress.' });
+      return;
+    }
+    const { title, description, category, html } = req.body ?? {};
+    const sites = readSites();
+    const idx = sites.findIndex((s) => s.slug === slug);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Webbsidan hittades inte.' });
+      return;
+    }
+    if (typeof html === 'string' && Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {
+      res.status(413).json({ error: 'HTML-filen får vara max 1,5 MB.' });
+      return;
+    }
+
+    const current = sites[idx];
+    const updated: StoredSite = {
+      ...current,
+      title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 100) : current.title,
+      description:
+        typeof description === 'string' ? description.trim().slice(0, 260) : current.description,
+      category:
+        typeof category === 'string' && ALLOWED_CATEGORIES.has(category)
+          ? category
+          : current.category,
+      html: typeof html === 'string' && html.trim() ? html : current.html,
+      updatedAt: new Date().toISOString(),
+    };
+    sites[idx] = updated;
+    atomicWriteJson(SITES_FILE, sites);
+    res.json({ site: updated });
+  });
+
+  app.delete('/api/sites/:slug', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    if (!VALID_SLUG_RE.test(slug)) {
+      res.status(400).json({ error: 'Ogiltig sidaddress.' });
+      return;
+    }
+    const sites = readSites();
+    const next = sites.filter((s) => s.slug !== slug);
+    if (next.length === sites.length) {
+      res.status(404).json({ error: 'Webbsidan hittades inte.' });
+      return;
+    }
+    atomicWriteJson(SITES_FILE, next);
+    res.json({ deleted: slug });
+  });
+
+  // ── Live Hosted Website Delivery (/s/:slug) ───────────────────────────────
+  // Serves local seeded sites directly; passes unknown slugs through to the SPA
+  // so permanently stored Firestore websites render at /s/:slug across restarts.
+  app.get('/s/:slug', (req: Request, res: Response, next) => {
+    const slug = normalizeSlug(req.params.slug);
+    if (!VALID_SLUG_RE.test(slug)) {
+      next();
+      return;
+    }
+    const sites = readSites();
+    const site = sites.find((s) => s.slug === slug);
+    if (!site) {
+      next();
+      return;
+    }
+
+    // Increment real view counter (ignore preview query param)
+    if (req.query.preview !== '1') {
+      site.views += 1;
+      try {
+        atomicWriteJson(SITES_FILE, sites);
+      } catch {
+        // Non-fatal if counter write fails transiently
+      }
+    }
+
+    // Strictly isolate untrusted user HTML from host origin script execution
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self' 'unsafe-inline' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob:; script-src 'none'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self';"
+    );
+    res.send(site.html);
+  });
+
+  // ── Hosted Video Library API ──────────────────────────────────────────────
+  app.get('/api/videos', (_req: Request, res: Response) => {
+    const videos = readVideos().sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    res.json({ videos });
+  });
+
+  app.post('/api/videos', (req: Request, res: Response) => {
+    const { title, prompt, aspectRatio, durationSec, style, mimeType, dataBase64 } = req.body ?? {};
+    if (typeof title !== 'string' || !title.trim()) {
+      res.status(400).json({ error: 'Ange en titel för videon.' });
+      return;
+    }
+    if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
+      res.status(400).json({ error: 'Videodata saknas.' });
+      return;
+    }
+    const cleanMime = mimeType === 'video/mp4' ? 'video/mp4' : 'video/webm';
+    const ext = cleanMime === 'video/mp4' ? '.mp4' : '.webm';
+
+    const base64Payload = dataBase64.includes(',') ? dataBase64.split(',')[1] : dataBase64;
+    let videoBuffer: Buffer;
+    try {
+      videoBuffer = Buffer.from(base64Payload, 'base64');
+    } catch {
+      res.status(400).json({ error: 'Ogiltig videodata.' });
+      return;
+    }
+    if (videoBuffer.length === 0 || videoBuffer.length > MAX_VIDEO_BYTES) {
+      res.status(413).json({ error: 'Videon måste vara mellan 1 byte och 25 MB.' });
+      return;
+    }
+
+    const id = `vid-${crypto.randomBytes(6).toString('hex')}`;
+    const fileName = safeBaseName(id, ext);
+    const targetPath = path.resolve(VIDEOS_DIR, fileName);
+    if (!isSafeResolvedPath(VIDEOS_DIR, targetPath)) {
+      res.status(400).json({ error: 'Ogiltig filsökväg.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, videoBuffer);
+
+    const record: StoredVideo = {
+      id,
+      title: title.trim().slice(0, 100),
+      prompt: typeof prompt === 'string' ? prompt.trim().slice(0, 500) : '',
+      aspectRatio: aspectRatio === '9:16' ? '9:16' : '16:9',
+      durationSec: Math.min(60, Math.max(2, Number(durationSec) || 12)),
+      style: typeof style === 'string' && ALLOWED_STYLES.has(style) ? style : 'nordic',
+      mimeType: cleanMime,
+      fileName,
+      sizeBytes: videoBuffer.length,
+      createdAt: new Date().toISOString(),
+      url: `/v/${id}`,
+    };
+
+    const videos = readVideos();
+    videos.unshift(record);
+    atomicWriteJson(VIDEOS_FILE, videos);
+    res.status(201).json({ video: record });
+  });
+
+  app.get('/v/:id', (req: Request, res: Response) => {
+    const rawId = typeof req.params.id === 'string' ? req.params.id : '';
+    if (!/^vid-[a-f0-9]{12}$/.test(rawId)) {
+      res.status(404).type('text/plain').send('Videon hittades inte.');
+      return;
+    }
+    const video = readVideos().find((v) => v.id === rawId);
+    if (!video) {
+      res.status(404).type('text/plain').send('Videon hittades inte.');
+      return;
+    }
+    const filePath = path.resolve(VIDEOS_DIR, video.fileName);
+    if (!isSafeResolvedPath(VIDEOS_DIR, filePath) || !fs.existsSync(filePath)) {
+      res.status(404).type('text/plain').send('Videofilen saknas.');
+      return;
+    }
+
+    const stat = fs.statSync(filePath);
+    const total = stat.size;
+    res.setHeader('Content-Type', video.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+        if (start <= end && start < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  app.delete('/api/videos/:id', (req: Request, res: Response) => {
+    const rawId = typeof req.params.id === 'string' ? req.params.id : '';
+    if (!/^vid-[a-f0-9]{12}$/.test(rawId)) {
+      res.status(400).json({ error: 'Ogiltigt video-ID.' });
+      return;
+    }
+    const videos = readVideos();
+    const target = videos.find((v) => v.id === rawId);
+    if (!target) {
+      res.status(404).json({ error: 'Videon hittades inte.' });
+      return;
+    }
+    const filePath = path.resolve(VIDEOS_DIR, target.fileName);
+    if (isSafeResolvedPath(VIDEOS_DIR, filePath) && fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    atomicWriteJson(
+      VIDEOS_FILE,
+      videos.filter((v) => v.id !== rawId)
+    );
+    res.json({ deleted: rawId });
+  });
+
+  // ── AI Website Generator (gemini-helium) ──────────────────────────────────
+  app.post('/api/ai/generate-site', async (req: Request, res: Response) => {
+    const { prompt, style } = req.body ?? {};
+    if (typeof prompt !== 'string' || prompt.trim().length < 6) {
+      res.status(400).json({ error: 'Beskriv din webbsida med minst några ord.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY saknas på servern. Kontrollera Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const styleGuidance =
+        style === 'dark'
+          ? 'Mörkt skandinaviskt tema (#0F172A bakgrund, #F8FAFC text, subtil cobalt accent #3B82F6).'
+          : style === 'warm'
+            ? 'Varmt redaktionellt tema (#FDFCFB bakgrund, #1F2421 text, subtil sten- och träton).'
+            : 'Ljust nordiskt minimalt tema (#F8F9FA/#FFFFFF bakgrund, #111827 text, accent #1D4ED8).';
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'Du är en senior nordisk webbdesigner och frontendutvecklare. Svara alltid med giltig JSON enligt schemat. All synlig text på webbsidan ska vara på naturlig, idiomatisk svenska. Skapa en komplett, fristående, responsiv HTML5-sida med inbäddad <style> (Google Fonts: Plus Jakarta Sans och DM Sans). Inkludera INGA <script>-taggar, INGA externa bilder (använd snygga CSS-gradienter, rena geometriska SVG-illustrationer eller kortfattade typografiska sektioner istället), och INGA formulär med externa action-adresser.',
+        input: `Skapa en komplett webbsida på svenska utifrån följande önskemål: "${prompt.trim().slice(0, 1200)}". Stil: ${styleGuidance} Inkludera tydlig header, hero-sektion, 2–3 genomarbetade innehållssektioner och en stilren footer.`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Kort projekttitel på svenska' },
+              slug: { type: 'string', description: 'URL-slug med endast a-z, 0-9 och bindestreck' },
+              description: { type: 'string', description: 'Kort beskrivning på en mening' },
+              category: {
+                type: 'string',
+                enum: ['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt'],
+              },
+              html: {
+                type: 'string',
+                description: 'Komplett <!doctype html>...</html> med inbäddad CSS, inga scripts.',
+              },
+            },
+            required: ['title', 'slug', 'description', 'category', 'html'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: 'AI-tjänsten returnerade inget svar. Försök igen.' });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as {
+        title: string;
+        slug: string;
+        description: string;
+        category: string;
+        html: string;
+      };
+
+      const cleanedHtml = extractHtmlBlock(parsed.html || '');
+      if (!cleanedHtml.toLowerCase().includes('<html')) {
+        res.status(502).json({ error: 'Genererad HTML var ofullständig. Försök igen.' });
+        return;
+      }
+
+      res.json({
+        title: (parsed.title || 'Ny webbsida').slice(0, 100),
+        slug: normalizeSlug(parsed.slug || parsed.title || 'ny-sida'),
+        description: (parsed.description || '').slice(0, 260),
+        category: ALLOWED_CATEGORIES.has(parsed.category) ? parsed.category : 'Övrigt',
+        html: cleanedHtml,
+      });
+    } catch (err) {
+      const { status, message } = getGeminiErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // ── AI Video Storyboard Director (gemini-helium) ──────────────────────────
+  app.post('/api/ai/generate-storyboard', async (req: Request, res: Response) => {
+    const { prompt, style, aspectRatio, targetDuration } = req.body ?? {};
+    if (typeof prompt !== 'string' || prompt.trim().length < 5) {
+      res.status(400).json({ error: 'Beskriv videon med minst några ord.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY saknas på servern. Kontrollera Settings > Secrets.',
+      });
+      return;
+    }
+
+    const safeStyle = typeof style === 'string' && ALLOWED_STYLES.has(style) ? style : 'nordic';
+    const safeRatio = aspectRatio === '9:16' ? '9:16' : '16:9';
+    const totalSec = Math.min(30, Math.max(8, Number(targetDuration) || 16));
+    const sceneCount = totalSec <= 10 ? 3 : totalSec <= 18 ? 4 : 5;
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'Du är en erfaren svensk filmregissör och motion designer. Skriv korta, slagkraftiga texter på idiomatisk svenska för en animerad presentationsvideo med exakt angivet antal scener. Varje rubrik ska vara kort (max 6 ord), varje underrubrik koncis (max 14 ord) och varje kicker max 3 ord. Returnera endast giltig JSON enligt schemat.',
+        input: `Regissera en ${totalSec} sekunder lång ${safeRatio}-video med ${sceneCount} scener baserad på denna idé: "${prompt.trim().slice(0, 800)}". Visuell stil: ${safeStyle}. Fördela durationSec så att summan blir cirka ${totalSec} sekunder (minst 3 sekunder per scen). Variera motion och layout mellan scenerna för dynamiskt tempo.`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              scenes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    kicker: { type: 'string' },
+                    headline: { type: 'string' },
+                    subtitle: { type: 'string' },
+                    durationSec: { type: 'number' },
+                    motion: {
+                      type: 'string',
+                      enum: ['zoom-in', 'zoom-out', 'pan-left', 'pan-right', 'drift'],
+                    },
+                    layout: {
+                      type: 'string',
+                      enum: ['centered', 'editorial-left', 'split-accent', 'minimal-bottom'],
+                    },
+                  },
+                  required: ['kicker', 'headline', 'subtitle', 'durationSec', 'motion', 'layout'],
+                },
+              },
+            },
+            required: ['title', 'scenes'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: 'AI-tjänsten returnerade ingen filmplan.' });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as {
+        title: string;
+        scenes: Array<{
+          kicker: string;
+          headline: string;
+          subtitle: string;
+          durationSec: number;
+          motion: string;
+          layout: string;
+        }>;
+      };
+
+      const palettes: Record<string, Record<string, string>> = {
+        nordic: {
+          bgPrimary: '#F8F9FA',
+          bgSecondary: '#E5E7EB',
+          textPrimary: '#111827',
+          textMuted: '#4B5563',
+          accent: '#1D4ED8',
+        },
+        editorial_dark: {
+          bgPrimary: '#0F172A',
+          bgSecondary: '#1E293B',
+          textPrimary: '#F8FAFC',
+          textMuted: '#CBD5E1',
+          accent: '#60A5FA',
+        },
+        architect: {
+          bgPrimary: '#F5F3EF',
+          bgSecondary: '#E2DDD4',
+          textPrimary: '#1C1917',
+          textMuted: '#57534E',
+          accent: '#292524',
+        },
+        cobalt_studio: {
+          bgPrimary: '#0B1E4A',
+          bgSecondary: '#1E3A8A',
+          textPrimary: '#FFFFFF',
+          textMuted: '#DBEAFE',
+          accent: '#93C5FD',
+        },
+      };
+
+      const scenes = (parsed.scenes || []).slice(0, 6).map((s, idx) => ({
+        id: `scene-${idx + 1}-${crypto.randomBytes(2).toString('hex')}`,
+        kicker: (s.kicker || `Scen ${idx + 1}`).slice(0, 32),
+        headline: (s.headline || 'Ny scen').slice(0, 80),
+        subtitle: (s.subtitle || '').slice(0, 160),
+        durationSec: Math.min(10, Math.max(2.5, Math.round((Number(s.durationSec) || 4) * 2) / 2)),
+        motion: ['zoom-in', 'zoom-out', 'pan-left', 'pan-right', 'drift'].includes(s.motion)
+          ? s.motion
+          : 'zoom-in',
+        layout: ['centered', 'editorial-left', 'split-accent', 'minimal-bottom'].includes(s.layout)
+          ? s.layout
+          : 'centered',
+      }));
+
+      res.json({
+        storyboard: {
+          title: (parsed.title || 'Ny AI-video').slice(0, 80),
+          style: safeStyle,
+          aspectRatio: safeRatio,
+          palette: palettes[safeStyle] || palettes.nordic,
+          scenes,
+        },
+      });
+    } catch (err) {
+      const { status, message } = getGeminiErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // ── Real AI Video Generation (gemini-omni-1.2-flash on v1beta) ────────────
+  app.post(
+    '/api/ai/generate-video',
+    express.json({ limit: '12mb' }),
+    async (req: Request, res: Response) => {
+      const { prompt, title, aspectRatio, duration, resolution, imageBase64, imageMimeType } =
+        req.body ?? {};
+      if (typeof prompt !== 'string' || prompt.trim().length < 5) {
+        res.status(400).json({ error: 'Beskriv videon du vill skapa med minst några ord.' });
+        return;
+      }
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+        });
+        return;
+      }
+
+      const safeRatio = aspectRatio === '9:16' ? '9:16' : '16:9';
+      const allowedDurations = new Set(['3s', '5s', '6s', '8s', '10s', '12s', '15s']);
+      const safeDuration =
+        typeof duration === 'string' && allowedDurations.has(duration) ? duration : '8s';
+      const allowedResolutions = new Set(['360p', '720p', '1080p']);
+      const safeResolution =
+        typeof resolution === 'string' && allowedResolutions.has(resolution) ? resolution : '720p';
+
+      const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+      const hasImage =
+        typeof imageBase64 === 'string' &&
+        imageBase64.trim().length > 0 &&
+        typeof imageMimeType === 'string' &&
+        allowedImageMimes.has(imageMimeType);
+
+      const cleanBase64 = hasImage
+        ? (imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64).trim()
+        : '';
+
+      const interactionInput = hasImage
+        ? [
+            { type: 'image' as const, mime_type: imageMimeType, data: cleanBase64 },
+            { type: 'text' as const, text: prompt.trim().slice(0, 1200) },
+          ]
+        : prompt.trim().slice(0, 1200);
+
+      try {
+        const interaction = await mediaBetaAi.interactions.create(
+          {
+            model: 'gemini-omni-1.2-flash',
+            input: interactionInput,
+            background: false,
+            store: false,
+            stream: false,
+            response_format: {
+              type: 'video',
+              aspect_ratio: safeRatio,
+              duration: safeDuration,
+              resolution: safeResolution,
+            },
+          },
+          { timeout: 300_000 }
+        );
+
+        const videoPart = interaction.output_video;
+        let videoBuffer: Buffer;
+        if (videoPart?.data) {
+          videoBuffer = Buffer.from(videoPart.data, 'base64');
+        } else if (videoPart?.uri) {
+          // Strict host validation before fetching upstream video URI
+          const parsedUri = new URL(videoPart.uri);
+          if (
+            parsedUri.protocol !== 'https:' ||
+            parsedUri.hostname !== 'generativelanguage.googleapis.com'
+          ) {
+            throw new Error(`Oväntad videohost: ${parsedUri.origin}`);
+          }
+          const upstream = await fetch(parsedUri, {
+            headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+          });
+          if (!upstream.ok) {
+            throw new Error(`Videonedladdning misslyckades: HTTP ${upstream.status}`);
+          }
+          videoBuffer = Buffer.from(await upstream.arrayBuffer());
+        } else {
+          throw new Error(
+            `Ingen videofil returnerades (status: ${interaction.status ?? 'okänd'}).`
+          );
+        }
+
+        if (videoBuffer.length === 0 || videoBuffer.length > MAX_VIDEO_BYTES * 2) {
+          res.status(502).json({ error: 'Den genererade videofilen var tom eller för stor.' });
+          return;
+        }
+
+        const id = `vid-${crypto.randomBytes(6).toString('hex')}`;
+        const mimeType =
+          videoPart?.mime_type && videoPart.mime_type.includes('webm') ? 'video/webm' : 'video/mp4';
+        const ext = mimeType === 'video/webm' ? '.webm' : '.mp4';
+        const fileName = safeBaseName(id, ext);
+        const targetPath = path.resolve(VIDEOS_DIR, fileName);
+        if (!isSafeResolvedPath(VIDEOS_DIR, targetPath)) {
+          res.status(400).json({ error: 'Ogiltig filsökväg.' });
+          return;
+        }
+
+        fs.writeFileSync(targetPath, videoBuffer);
+
+        const numericDuration = parseInt(safeDuration, 10) || 8;
+        const record: StoredVideo = {
+          id,
+          title:
+            typeof title === 'string' && title.trim()
+              ? title.trim().slice(0, 100)
+              : prompt.trim().slice(0, 60),
+          prompt: prompt.trim().slice(0, 500),
+          aspectRatio: safeRatio,
+          durationSec: numericDuration,
+          style: 'nordic',
+          mimeType,
+          fileName,
+          sizeBytes: videoBuffer.length,
+          createdAt: new Date().toISOString(),
+          url: `/v/${id}`,
+        };
+
+        const videos = readVideos();
+        videos.unshift(record);
+        atomicWriteJson(VIDEOS_FILE, videos);
+        res.status(201).json({ video: record });
+      } catch (err) {
+        const { status, message } = getGeminiErrorMessage(err);
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
+  if (!isProduction) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`NordVärd körs på http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Kunde inte starta servern:', err);
+  process.exit(1);
+});

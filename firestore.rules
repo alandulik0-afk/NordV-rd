@@ -1,0 +1,153 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net — default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidSlug(slug) {
+      return slug is string
+        && slug.size() >= 2
+        && slug.size() <= 62
+        && slug.matches('^[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?$');
+    }
+
+    function isValidCategory(category) {
+      return category in ['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt'];
+    }
+
+    // 3. Validation Blueprint (reused on both create and update)
+    function isValidSite(data, slug) {
+      return data.slug is string
+        && data.slug == slug
+        && isValidSlug(data.slug)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 100
+        && data.description is string
+        && data.description.size() <= 260
+        && data.category is string
+        && isValidCategory(data.category)
+        && data.html is string
+        && data.html.size() >= 1
+        && data.html.size() <= 750000
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 240))
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.isPublic is bool
+        && data.views is number
+        && data.views >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasStrictCreateKeys(data) {
+      return data.keys().hasAll([
+        'slug',
+        'title',
+        'description',
+        'category',
+        'html',
+        'ownerId',
+        'isPublic',
+        'views',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'slug',
+        'title',
+        'description',
+        'category',
+        'html',
+        'thumbnailUrl',
+        'ownerId',
+        'isPublic',
+        'views',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    // 4. Permanently Hosted Websites Collection
+    match /sites/{slug} {
+      // Single-document public/owner read (also allows checking if a slug is available)
+      allow get: if isValidSlug(slug) && (
+        resource == null ||
+        existing().isPublic == true ||
+        (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+
+      // Enforced list query boundaries (no blanket reads)
+      allow list: if existing().isPublic == true ||
+        (isSignedIn() && existing().ownerId == request.auth.uid);
+
+      // Authenticated verified creator publishes a new website
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidSlug(slug)
+        && hasStrictCreateKeys(incoming())
+        && isValidSite(incoming(), slug)
+        && incoming().ownerId == request.auth.uid
+        && incoming().views == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Action-based update pattern
+      allow update: if isValidSlug(slug)
+        && isValidSite(incoming(), slug)
+        && (
+          // Action 1: Verified owner edits website content/metadata
+          (
+            isSignedIn()
+            && isVerified()
+            && existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'description',
+              'category',
+              'html',
+              'thumbnailUrl',
+              'isPublic',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Public visit counter increments strictly by +1
+          (
+            existing().isPublic == true
+            && incoming().views == existing().views + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['views'])
+          )
+        );
+
+      // Verified owner deletes their own website
+      allow delete: if isSignedIn()
+        && isVerified()
+        && isValidSlug(slug)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

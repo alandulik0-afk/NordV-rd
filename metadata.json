@@ -1,0 +1,6 @@
+{
+  "name": "NordVärd — Gratis webbhotell och AI-videostudio",
+  "description": "Skapa, förhandsgranska och publicera webbsidor gratis med egna länkar, och producera AI-regisserade videor direkt i webbläsaren.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

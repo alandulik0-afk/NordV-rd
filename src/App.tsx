@@ -1,0 +1,348 @@
+import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import type { User } from 'firebase/auth';
+import { auth, googleProvider } from './lib/firebase';
+import { deleteCloudSite, listPublicSites, listUserSites } from './lib/sitesStore';
+import { Header } from './components/Header';
+import { OverviewView } from './components/OverviewView';
+import { SitesView } from './components/SitesView';
+import { TemplatesView } from './components/TemplatesView';
+import { VideoStudioView } from './components/VideoStudioView';
+import { SiteBuilderModal } from './components/SiteBuilderModal';
+import { SitePreviewModal } from './components/SitePreviewModal';
+import { PublicSiteViewer } from './components/PublicSiteViewer';
+import { SITE_TEMPLATES } from './data/templates';
+import type { HostedSite, HostedVideo, NavTab, SiteTemplate } from './types';
+
+function detectPublicSlug(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+export default function App() {
+  const publicSlug = detectPublicSlug();
+  if (publicSlug) {
+    return <PublicSiteViewer slug={publicSlug} />;
+  }
+
+  return <WorkspaceApp />;
+}
+
+function WorkspaceApp() {
+  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const [sites, setSites] = useState<HostedSite[]>([]);
+  const [videos, setVideos] = useState<HostedVideo[]>([]);
+  const [isLoadingSites, setIsLoadingSites] = useState(true);
+
+  // Modals
+  const [builderState, setBuilderState] = useState<{
+    open: boolean;
+    site?: HostedSite | null;
+    template?: SiteTemplate | null;
+    videoEmbed?: HostedVideo | null;
+    initialPrompt?: string;
+  }>({ open: false });
+
+  const [previewState, setPreviewState] = useState<{
+    open: boolean;
+    title: string;
+    slug?: string;
+    html: string;
+    isLiveHosted: boolean;
+    siteRef?: HostedSite;
+  } | null>(null);
+
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = (message: string) => {
+    setToast(message);
+    setTimeout(() => setToast((curr) => (curr === message ? null : curr)), 3500);
+  };
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const loadSites = useCallback(async (currentUser: User | null) => {
+    setIsLoadingSites(true);
+    const merged = new Map<string, HostedSite>();
+    try {
+      const [cloudPublic, serverRes] = await Promise.all([
+        listPublicSites().catch(() => [] as HostedSite[]),
+        fetch('/api/sites')
+          .then((r) => (r.ok ? r.json() : { sites: [] }))
+          .catch(() => ({ sites: [] })),
+      ]);
+
+      cloudPublic.forEach((s) => merged.set(s.slug, s));
+
+      if (currentUser) {
+        const ownSites = await listUserSites(currentUser.uid).catch(() => [] as HostedSite[]);
+        ownSites.forEach((s) => merged.set(s.slug, s));
+      }
+
+      const localSeeded: HostedSite[] = Array.isArray(serverRes.sites) ? serverRes.sites : [];
+      localSeeded.forEach((s) => {
+        if (!merged.has(s.slug)) merged.set(s.slug, s);
+      });
+
+      setSites(
+        Array.from(merged.values()).sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        )
+      );
+    } finally {
+      setIsLoadingSites(false);
+    }
+  }, []);
+
+  const fetchVideos = useCallback(async () => {
+    try {
+      const res = await fetch('/api/videos');
+      if (!res.ok) return;
+      const data = await res.json();
+      setVideos(Array.isArray(data.videos) ? data.videos : []);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    loadSites(user);
+  }, [authReady, user, loadSites]);
+
+  useEffect(() => {
+    fetchVideos();
+  }, [fetchVideos]);
+
+  const handleSignIn = async (): Promise<User | null> => {
+    const cred = await signInWithPopup(auth, googleProvider);
+    showToast(`Inloggad som ${cred.user.displayName || cred.user.email}`);
+    return cred.user;
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    showToast('Du har loggats ut.');
+  };
+
+  const handleSiteSaved = (saved: HostedSite) => {
+    setSites((prev) => {
+      const idx = prev.findIndex((s) => s.slug === saved.slug);
+      if (idx === -1) return [saved, ...prev];
+      const next = [...prev];
+      next[idx] = saved;
+      return next;
+    });
+    setBuilderState({ open: false });
+    setActiveTab('sites');
+    showToast(`Publicerad permanent i molnet! Live på /s/${saved.slug}`);
+  };
+
+  const handleDeleteSite = async (slug: string) => {
+    try {
+      await deleteCloudSite(slug);
+      setSites((prev) => prev.filter((s) => s.slug !== slug));
+      showToast('Webbsidan togs bort.');
+    } catch {
+      showToast('Kunde inte ta bort webbsidan.');
+    }
+  };
+
+  const handleVideoSaved = (video: HostedVideo) => {
+    setVideos((prev) => [video, ...prev.filter((v) => v.id !== video.id)]);
+    showToast(`Videon "${video.title}" sparades i ditt bibliotek.`);
+  };
+
+  const handleVideoDeleted = async (id: string) => {
+    const res = await fetch(`/api/videos/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      setVideos((prev) => prev.filter((v) => v.id !== id));
+      showToast('Videon togs bort.');
+    }
+  };
+
+  const handleEmbedInSite = (video: HostedVideo) => {
+    setBuilderState({
+      open: true,
+      videoEmbed: video,
+      site: null,
+      template: null,
+    });
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F8F9FA] text-[#111827]">
+      <Header
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onCreateSite={() => setBuilderState({ open: true })}
+      />
+
+      <main className="flex-1">
+        {activeTab === 'overview' && (
+          <OverviewView
+            sites={sites}
+            videos={videos}
+            templates={SITE_TEMPLATES}
+            onNavigate={setActiveTab}
+            onCreateSite={() => setBuilderState({ open: true })}
+            onQuickAiBuild={(promptText) =>
+              setBuilderState({ open: true, initialPrompt: promptText })
+            }
+            onPreviewSite={(site) =>
+              setPreviewState({
+                open: true,
+                title: site.title,
+                slug: site.slug,
+                html: site.html,
+                isLiveHosted: true,
+                siteRef: site,
+              })
+            }
+            onUseTemplate={(template) => setBuilderState({ open: true, template })}
+          />
+        )}
+
+        {activeTab === 'sites' && (
+          <SitesView
+            sites={sites}
+            isLoading={isLoadingSites}
+            user={user}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onCreateSite={() => setBuilderState({ open: true })}
+            onEditSite={(site) => setBuilderState({ open: true, site })}
+            onPreviewSite={(site) =>
+              setPreviewState({
+                open: true,
+                title: site.title,
+                slug: site.slug,
+                html: site.html,
+                isLiveHosted: true,
+                siteRef: site,
+              })
+            }
+            onDeleteSite={handleDeleteSite}
+          />
+        )}
+
+        {activeTab === 'video' && (
+          <VideoStudioView
+            videos={videos}
+            onVideoSaved={handleVideoSaved}
+            onVideoDeleted={handleVideoDeleted}
+            onEmbedInSite={handleEmbedInSite}
+          />
+        )}
+
+        {activeTab === 'templates' && (
+          <TemplatesView
+            templates={SITE_TEMPLATES}
+            onUseTemplate={(template) => setBuilderState({ open: true, template })}
+            onPreviewTemplate={(template) =>
+              setPreviewState({
+                open: true,
+                title: template.title,
+                html: template.html,
+                isLiveHosted: false,
+              })
+            }
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-slate-200 bg-white">
+        <div className="max-w-[1200px] mx-auto px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-slate-500">
+          <div className="font-display font-semibold text-slate-900">NordVärd</div>
+          <div className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className="hover:text-slate-900 cursor-pointer"
+            >
+              Översikt
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('sites')}
+              className="hover:text-slate-900 cursor-pointer"
+            >
+              Mina sidor
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('video')}
+              className="hover:text-slate-900 cursor-pointer"
+            >
+              Videostudio
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('templates')}
+              className="hover:text-slate-900 cursor-pointer"
+            >
+              Mallar
+            </button>
+          </div>
+          <div className="text-xs text-slate-500">
+            © {new Date().getFullYear()} NordVärd · Gratis webbhotell
+          </div>
+        </div>
+      </footer>
+
+      {builderState.open && (
+        <SiteBuilderModal
+          initialSite={builderState.site}
+          initialTemplate={builderState.template}
+          initialVideoEmbed={builderState.videoEmbed}
+          initialPrompt={builderState.initialPrompt}
+          user={user}
+          onSignIn={handleSignIn}
+          videos={videos}
+          onClose={() => setBuilderState({ open: false })}
+          onSaved={handleSiteSaved}
+        />
+      )}
+
+      {previewState?.open && (
+        <SitePreviewModal
+          title={previewState.title}
+          slug={previewState.slug}
+          html={previewState.html}
+          isLiveHosted={previewState.isLiveHosted}
+          onClose={() => setPreviewState(null)}
+          onEdit={
+            previewState.siteRef &&
+            user &&
+            previewState.siteRef.ownerId === user.uid
+              ? () => {
+                  const target = previewState.siteRef;
+                  setPreviewState(null);
+                  setBuilderState({ open: true, site: target });
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-50 px-4 py-2.5 bg-slate-900 text-white text-sm rounded-lg shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

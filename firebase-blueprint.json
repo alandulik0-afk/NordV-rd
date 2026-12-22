@@ -1,0 +1,90 @@
+{
+  "entities": {
+    "Site": {
+      "title": "Site",
+      "description": "A publicly or privately hosted website created or uploaded by a user on NordVärd.",
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "Unique URL-safe slug identifier for /s/{slug}.",
+          "minLength": 2,
+          "maxLength": 62,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable website title.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "description": "Short one-sentence description of the website.",
+          "minLength": 0,
+          "maxLength": 260
+        },
+        "category": {
+          "type": "string",
+          "description": "Website category classification.",
+          "enum": ["Portfölj", "Restaurang", "Företag", "Produkt", "Övrigt"]
+        },
+        "html": {
+          "type": "string",
+          "description": "Complete self-contained HTML and CSS source for the hosted site (under 750 KB).",
+          "minLength": 1,
+          "maxLength": 750000
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "description": "Optional local relative thumbnail image path.",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the creator who owns this site.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether the hosted website is publicly viewable at /s/{slug}."
+        },
+        "views": {
+          "type": "number",
+          "description": "Public visit counter incremented when visitors open the site."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the site was first published."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the site was last modified."
+        }
+      },
+      "required": [
+        "slug",
+        "title",
+        "description",
+        "category",
+        "html",
+        "ownerId",
+        "isPublic",
+        "views",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/sites/{slug}": {
+      "schema": { "$ref": "#/entities/Site" },
+      "description": "Stores permanently hosted websites published via NordVärd, keyed by URL slug."
+    }
+  }
+}

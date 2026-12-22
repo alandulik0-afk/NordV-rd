@@ -1,0 +1,71 @@
+export type NavTab = 'overview' | 'sites' | 'video' | 'templates';
+
+export type SiteCategory = 'Portfölj' | 'Restaurang' | 'Företag' | 'Produkt' | 'Övrigt';
+
+export interface HostedSite {
+  slug: string;
+  title: string;
+  description: string;
+  category: SiteCategory;
+  html: string;
+  views: number;
+  createdAt: string;
+  updatedAt: string;
+  thumbnailUrl?: string;
+  ownerId?: string;
+  isPublic?: boolean;
+}
+
+export interface HostedVideo {
+  id: string;
+  title: string;
+  prompt: string;
+  aspectRatio: '16:9' | '9:16';
+  durationSec: number;
+  style: VideoStyleId;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+  url: string;
+}
+
+export type VideoStyleId = 'nordic' | 'editorial_dark' | 'architect' | 'cobalt_studio';
+
+export type SceneMotion = 'zoom-in' | 'zoom-out' | 'pan-left' | 'pan-right' | 'drift';
+
+export interface VideoScene {
+  id: string;
+  kicker: string;
+  headline: string;
+  subtitle: string;
+  durationSec: number;
+  motion: SceneMotion;
+  layout: 'centered' | 'editorial-left' | 'split-accent' | 'minimal-bottom';
+  backgroundImage?: string;
+}
+
+export interface VideoPalette {
+  bgPrimary: string;
+  bgSecondary: string;
+  textPrimary: string;
+  textMuted: string;
+  accent: string;
+}
+
+export interface VideoStoryboard {
+  title: string;
+  style: VideoStyleId;
+  aspectRatio: '16:9' | '9:16';
+  palette: VideoPalette;
+  scenes: VideoScene[];
+}
+
+export interface SiteTemplate {
+  id: string;
+  title: string;
+  slugSuggestion: string;
+  category: SiteCategory;
+  description: string;
+  thumbnailUrl: string;
+  html: string;
+}
