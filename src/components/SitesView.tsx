@@ -4,10 +4,13 @@ import {
   Check,
   Copy,
   Eye,
+  Globe,
+  Loader2,
   LogIn,
   LogOut,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -18,10 +21,13 @@ interface SitesViewProps {
   sites: HostedSite[];
   isLoading: boolean;
   user: User | null;
+  syncingSlug?: string | null;
   onSignIn: () => Promise<User | null>;
   onSignOut: () => Promise<void>;
   onCreateSite: () => void;
   onEditSite: (site: HostedSite) => void;
+  onConnectDomain: (site: HostedSite) => void;
+  onSyncSite: (site: HostedSite) => Promise<void>;
   onPreviewSite: (site: HostedSite) => void;
   onDeleteSite: (slug: string) => Promise<void>;
 }
@@ -39,10 +45,13 @@ export function SitesView({
   sites,
   isLoading,
   user,
+  syncingSlug,
   onSignIn,
   onSignOut,
   onCreateSite,
   onEditSite,
+  onConnectDomain,
+  onSyncSite,
   onPreviewSite,
   onDeleteSite,
 }: SitesViewProps) {
@@ -51,6 +60,22 @@ export function SitesView({
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
   const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const handleSignInClick = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await onSignIn();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Kunde inte logga in med Google.'
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -111,10 +136,15 @@ export function SitesView({
           ) : (
             <button
               type="button"
-              onClick={onSignIn}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
+              onClick={handleSignInClick}
+              disabled={signingIn}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
             >
-              <LogIn className="w-3.5 h-3.5" />
+              {signingIn ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <LogIn className="w-3.5 h-3.5" />
+              )}
               Logga in med Google
             </button>
           )}
@@ -128,6 +158,15 @@ export function SitesView({
           </button>
         </div>
       </div>
+
+      {authError && (
+        <div
+          role="alert"
+          className="mb-5 px-4 py-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg"
+        >
+          {authError}
+        </div>
+      )}
 
       {/* Controls row */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
@@ -208,7 +247,7 @@ export function SitesView({
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                   <th className="py-3 px-5">Webbsida</th>
                   <th className="py-3 px-4">Adress</th>
-                  <th className="py-3 px-4">Lagring</th>
+                  <th className="py-3 px-4">Koppling</th>
                   <th className="py-3 px-4 text-right">Visningar</th>
                   <th className="py-3 px-4 text-right">Uppdaterad</th>
                   <th className="py-3 px-5 text-right">Åtgärder</th>
@@ -220,6 +259,7 @@ export function SitesView({
                   const isConfirming = confirmDeleteSlug === site.slug;
                   const isCloud = Boolean(site.ownerId);
                   const canModify = Boolean(user && site.ownerId && site.ownerId === user.uid);
+                  const canSync = canModify && Boolean(site.githubRepo || site.sourceUrl);
                   return (
                     <tr key={site.slug} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-4 px-5">
@@ -240,9 +280,25 @@ export function SitesView({
                           /s/{site.slug}
                           <ArrowUpRight className="w-3.5 h-3.5" />
                         </a>
+                        {site.customDomain && (
+                          <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                            {site.customDomain}
+                            {site.domainVerified ? ' · Verifierad' : ' · Ej verifierad'}
+                          </div>
+                        )}
                       </td>
                       <td className="py-4 px-4 text-xs text-slate-600 whitespace-nowrap">
-                        {isCloud ? 'Molnet (permanent)' : 'Exempelsida'}
+                        {site.githubRepo ? (
+                          <span className="font-mono">{site.githubRepo}</span>
+                        ) : site.sourceType === 'url' && site.sourceUrl ? (
+                          <span className="truncate max-w-[180px] inline-block align-bottom">
+                            URL · {site.sourceUrl.replace(/^https?:\/\//i, '').split('/')[0]}
+                          </span>
+                        ) : isCloud ? (
+                          'Molnet (permanent)'
+                        ) : (
+                          'Exempelsida'
+                        )}
                       </td>
                       <td className="py-4 px-4 text-right text-slate-700 tabular-nums whitespace-nowrap">
                         {site.views}
@@ -272,6 +328,31 @@ export function SitesView({
                               <Copy className="w-4 h-4" />
                             )}
                           </button>
+                          {canSync && (
+                            <button
+                              type="button"
+                              disabled={syncingSlug === site.slug}
+                              onClick={() => onSyncSite(site)}
+                              title="Synka om från kopplad källa"
+                              className="p-2 text-slate-600 hover:text-[#1D4ED8] hover:bg-blue-50 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              {syncingSlug === site.slug ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
+                          {canModify && (
+                            <button
+                              type="button"
+                              onClick={() => onConnectDomain(site)}
+                              title="Koppla egen domän"
+                              className="p-2 text-slate-600 hover:text-[#1D4ED8] hover:bg-blue-50 rounded-md cursor-pointer"
+                            >
+                              <Globe className="w-4 h-4" />
+                            </button>
+                          )}
                           {canModify && (
                             <button
                               type="button"

@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import type { User } from 'firebase/auth';
-import { auth, googleProvider } from './lib/firebase';
-import { deleteCloudSite, listPublicSites, listUserSites } from './lib/sitesStore';
+import { auth, formatFirebaseAuthError, googleProvider } from './lib/firebase';
+import {
+  deleteCloudSite,
+  listPublicSites,
+  listUserSites,
+  updateCloudSite,
+} from './lib/sitesStore';
 import { Header } from './components/Header';
 import { OverviewView } from './components/OverviewView';
 import { SitesView } from './components/SitesView';
@@ -10,6 +15,7 @@ import { TemplatesView } from './components/TemplatesView';
 import { VideoStudioView } from './components/VideoStudioView';
 import { SiteBuilderModal } from './components/SiteBuilderModal';
 import { SitePreviewModal } from './components/SitePreviewModal';
+import { DomainConnectModal } from './components/DomainConnectModal';
 import { PublicSiteViewer } from './components/PublicSiteViewer';
 import { SITE_TEMPLATES } from './data/templates';
 import type { HostedSite, HostedVideo, NavTab, SiteTemplate } from './types';
@@ -45,8 +51,11 @@ function WorkspaceApp() {
     template?: SiteTemplate | null;
     videoEmbed?: HostedVideo | null;
     initialPrompt?: string;
-    initialMode?: 'ai' | 'github' | 'code';
+    initialMode?: 'ai' | 'github' | 'url' | 'code';
   }>({ open: false });
+
+  const [domainModalSite, setDomainModalSite] = useState<HostedSite | null>(null);
+  const [syncingSlug, setSyncingSlug] = useState<string | null>(null);
 
   const [previewState, setPreviewState] = useState<{
     open: boolean;
@@ -126,9 +135,17 @@ function WorkspaceApp() {
   }, [fetchVideos]);
 
   const handleSignIn = async (): Promise<User | null> => {
-    const cred = await signInWithPopup(auth, googleProvider);
-    showToast(`Inloggad som ${cred.user.displayName || cred.user.email}`);
-    return cred.user;
+    try {
+      // Keep signInWithPopup as the first action inside the click gesture so browsers allow the popup
+      const cred = await signInWithPopup(auth, googleProvider);
+      showToast(`Inloggad som ${cred.user.displayName || cred.user.email}`);
+      return cred.user;
+    } catch (err) {
+      console.error('Google sign-in error:', err);
+      const message = formatFirebaseAuthError(err);
+      showToast(message);
+      throw new Error(message);
+    }
   };
 
   const handleSignOut = async () => {
@@ -156,6 +173,71 @@ function WorkspaceApp() {
       showToast('Webbsidan togs bort.');
     } catch {
       showToast('Kunde inte ta bort webbsidan.');
+    }
+  };
+
+  const handleSyncSite = async (site: HostedSite) => {
+    if (!site.githubRepo && !site.sourceUrl) return;
+    setSyncingSlug(site.slug);
+    try {
+      let nextHtml = site.html;
+      let nextTitle = site.title;
+      let nextDescription = site.description;
+      if (site.githubRepo) {
+        const res = await fetch('/api/github/import', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repoUrl: site.githubRepo,
+            branch: site.githubBranch || undefined,
+            filePath: site.githubPath || undefined,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Kunde inte synka från GitHub.');
+        nextHtml = data.html;
+        nextTitle = data.title || site.title;
+        nextDescription = data.description || site.description;
+        await updateCloudSite(site.slug, {
+          title: nextTitle,
+          description: nextDescription,
+          html: nextHtml,
+          githubBranch: data.branch || site.githubBranch || '',
+          githubPath: data.selectedFile || site.githubPath || '',
+        });
+      } else if (site.sourceUrl) {
+        const res = await fetch('/api/site/import-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: site.sourceUrl }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Kunde inte synka från webbsidan.');
+        nextHtml = data.html;
+        nextTitle = data.title || site.title;
+        nextDescription = data.description || site.description;
+        await updateCloudSite(site.slug, {
+          title: nextTitle,
+          description: nextDescription,
+          html: nextHtml,
+          sourceUrl: data.sourceUrl || site.sourceUrl,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      setSites((prev) =>
+        prev.map((item) =>
+          item.slug === site.slug
+            ? { ...item, title: nextTitle, description: nextDescription, html: nextHtml, updatedAt: nowIso }
+            : item
+        )
+      );
+      showToast(`Synkade "${site.title}" och uppdaterade /s/${site.slug}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Synkroniseringen misslyckades.');
+    } finally {
+      setSyncingSlug(null);
     }
   };
 
@@ -200,6 +282,9 @@ function WorkspaceApp() {
             onQuickAiBuild={(promptText) =>
               setBuilderState({ open: true, initialPrompt: promptText, initialMode: 'ai' })
             }
+            onConnectUrl={() =>
+              setBuilderState({ open: true, initialMode: 'url' })
+            }
             onImportGithub={() =>
               setBuilderState({ open: true, initialMode: 'github' })
             }
@@ -222,10 +307,13 @@ function WorkspaceApp() {
             sites={sites}
             isLoading={isLoadingSites}
             user={user}
+            syncingSlug={syncingSlug}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onCreateSite={() => setBuilderState({ open: true })}
             onEditSite={(site) => setBuilderState({ open: true, site })}
+            onConnectDomain={(site) => setDomainModalSite(site)}
+            onSyncSite={handleSyncSite}
             onPreviewSite={(site) =>
               setPreviewState({
                 open: true,
@@ -337,6 +425,19 @@ function WorkspaceApp() {
                 }
               : undefined
           }
+        />
+      )}
+
+      {domainModalSite && (
+        <DomainConnectModal
+          site={domainModalSite}
+          onClose={() => setDomainModalSite(null)}
+          onUpdated={(updated) => {
+            setDomainModalSite(updated);
+            setSites((prev) =>
+              prev.map((item) => (item.slug === updated.slug ? updated : item))
+            );
+          }}
         />
       )}
 

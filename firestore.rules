@@ -50,6 +50,14 @@ service cloud.firestore {
         && data.html.size() >= 1
         && data.html.size() <= 750000
         && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 240))
+        && (!('sourceType' in data) || (data.sourceType is string && data.sourceType in ['ai', 'html', 'github', 'url', 'template']))
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500))
+        && (!('githubRepo' in data) || (data.githubRepo is string && data.githubRepo.size() <= 140))
+        && (!('githubBranch' in data) || (data.githubBranch is string && data.githubBranch.size() <= 100))
+        && (!('githubPath' in data) || (data.githubPath is string && data.githubPath.size() <= 240))
+        && (!('customDomain' in data) || (data.customDomain is string && data.customDomain.size() <= 253))
+        && (!('domainVerified' in data) || data.domainVerified is bool)
+        && (!('domainVerifyToken' in data) || (data.domainVerifyToken is string && data.domainVerifyToken.size() <= 32))
         && data.ownerId is string
         && data.ownerId.size() >= 1
         && data.ownerId.size() <= 128
@@ -80,6 +88,14 @@ service cloud.firestore {
         'category',
         'html',
         'thumbnailUrl',
+        'sourceType',
+        'sourceUrl',
+        'githubRepo',
+        'githubBranch',
+        'githubPath',
+        'customDomain',
+        'domainVerified',
+        'domainVerifyToken',
         'ownerId',
         'isPublic',
         'views',
@@ -116,7 +132,7 @@ service cloud.firestore {
       allow update: if isValidSlug(slug)
         && isValidSite(incoming(), slug)
         && (
-          // Action 1: Verified owner edits website content/metadata
+          // Action 1: Verified owner edits website content/metadata/connections
           (
             isSignedIn()
             && isVerified()
@@ -130,6 +146,14 @@ service cloud.firestore {
               'category',
               'html',
               'thumbnailUrl',
+              'sourceType',
+              'sourceUrl',
+              'githubRepo',
+              'githubBranch',
+              'githubPath',
+              'customDomain',
+              'domainVerified',
+              'domainVerifyToken',
               'isPublic',
               'updatedAt'
             ])

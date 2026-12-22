@@ -7,6 +7,39 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  switch (code) {
+    case 'auth/popup-blocked':
+      return 'Webbläsaren blockerade inloggningsfönstret. Tillåt popup-fönster för denna sida och försök igen.';
+    case 'auth/popup-closed-by-user':
+      return 'Inloggningsfönstret stängdes innan inloggningen var klar. Försök igen.';
+    case 'auth/cancelled-popup-request':
+      return 'Ett annat inloggningsfönster är redan öppet. Stäng det och försök igen.';
+    case 'auth/unauthorized-domain':
+      return `Domänen "${host}" är inte godkänd i Firebase Authentication (Authorized domains). Öppna appen via den delade .run.app-länken eller lägg till "${host}" i Firebase Console.`;
+    case 'auth/operation-not-allowed':
+      return 'Google-inloggning är inte aktiverad i Firebase Console under Authentication > Sign-in method.';
+    case 'auth/web-storage-unsupported':
+      return 'Webbläsaren blockerar lagring/cookies för inloggning. Prova i ett vanligt fönster (inte inkognito) och tillåt tredjepartscookies.';
+    case 'auth/network-request-failed':
+      return 'Nätverksfel vid kontakt med Google-inloggningen. Kontrollera uppkopplingen och försök igen.';
+    case 'auth/internal-error':
+      return 'Ett tillfälligt fel uppstod i Google-inloggningen. Kontrollera att popup-fönster och cookies är tillåtna i webbläsaren.';
+    default:
+      if (code) {
+        return `Kunde inte logga in med Google (${code}). Kontrollera att popup-fönster och cookies är tillåtna.`;
+      }
+      return 'Kunde inte logga in med Google. Kontrollera att popup-fönster och cookies är tillåtna.';
+  }
+}
 
 export const OperationType = {
   CREATE: 'create',

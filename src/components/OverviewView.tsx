@@ -10,6 +10,7 @@ interface OverviewViewProps {
   onNavigate: (tab: NavTab) => void;
   onCreateSite: () => void;
   onQuickAiBuild: (prompt: string) => void;
+  onConnectUrl: () => void;
   onImportGithub: () => void;
   onPreviewSite: (site: HostedSite) => void;
   onUseTemplate: (template: SiteTemplate) => void;
@@ -22,6 +23,7 @@ export function OverviewView({
   onNavigate,
   onCreateSite,
   onQuickAiBuild,
+  onConnectUrl,
   onImportGithub,
   onPreviewSite,
   onUseTemplate,
@@ -78,6 +80,14 @@ export function OverviewView({
             <div className="mt-5 flex flex-wrap items-center gap-5 text-sm">
               <button
                 type="button"
+                onClick={onConnectUrl}
+                className="font-medium text-slate-800 hover:text-[#1D4ED8] inline-flex items-center gap-1 cursor-pointer"
+              >
+                Koppla webbsida
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
                 onClick={onImportGithub}
                 className="font-medium text-slate-700 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
               >
@@ -89,7 +99,7 @@ export function OverviewView({
                 onClick={() => onNavigate('video')}
                 className="font-medium text-[#1D4ED8] hover:text-[#1E40AF] inline-flex items-center gap-1 cursor-pointer"
               >
-                Öppna AI-videostudion
+                AI-videostudion
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>

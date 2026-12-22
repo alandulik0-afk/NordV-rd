@@ -4,8 +4,26 @@ import type { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import dns from 'dns';
+import http from 'http';
+import https from 'https';
+import net from 'net';
+import cookieParser from 'cookie-parser';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import {
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  deleteSessionToken,
+  getRedirectUri,
+  getSessionEntry,
+  getSessionToken,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  saveSessionToken,
+} from './server/oauthHelpers.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -370,10 +388,252 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use(cookieParser());
 
   // Raw body handler strictly for binary video uploads
   app.use('/api/videos', express.json({ limit: '35mb' }));
   app.use(express.json({ limit: '4mb' }));
+
+  // ── GitHub OAuth 2.0 (Popup Flow for Iframe Preview) ──────────────────────
+  const GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize';
+  const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
+  const GITHUB_SCOPE = 'repo read:user';
+
+  const OAUTH_SESSION_COOKIE_OPTS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const OAUTH_STATE_COOKIE_OPTS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  app.get('/api/auth/url', (_req: Request, res: Response) => {
+    const clientId = process.env['GITHUB_CLIENT_ID'];
+    const clientSecret = process.env['GITHUB_CLIENT_SECRET'];
+    if (!clientId || !clientSecret) {
+      res.status(500).json({
+        configured: false,
+        error:
+          'GITHUB_CLIENT_ID och GITHUB_CLIENT_SECRET saknas ännu under Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createOAuthState();
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...OAUTH_STATE_COOKIE_OPTS,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: getRedirectUri('/auth/callback'),
+      response_type: 'code',
+      scope: GITHUB_SCOPE,
+      state,
+    });
+    res.json({ url: `${GITHUB_AUTHORIZE_URL}?${params.toString()}` });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req: Request, res: Response) => {
+    const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(STATE_COOKIE_NAME, OAUTH_STATE_COOKIE_OPTS);
+
+    if (error || !code || !consumeOAuthState(state, stateNonce)) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, error || 'Ogiltigt säkerhetstillstånd (state).'));
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch(GITHUB_TOKEN_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': 'NordVard-Host',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: process.env['GITHUB_CLIENT_ID'] || '',
+          client_secret: process.env['GITHUB_CLIENT_SECRET'] || '',
+          code,
+          redirect_uri: getRedirectUri('/auth/callback'),
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      const tokenData = (await tokenResp.json()) as { access_token?: string; error?: string };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error || 'Token exchange failed');
+      }
+
+      let ghUser: { login: string; name: string; avatarUrl: string } | undefined;
+      try {
+        const userResp = await fetch('https://api.github.com/user', {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${tokenData.access_token}`,
+            'User-Agent': 'NordVard-Host',
+          },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (userResp.ok) {
+          const u = (await userResp.json()) as {
+            login?: string;
+            name?: string | null;
+            avatar_url?: string;
+          };
+          if (u.login) {
+            ghUser = {
+              login: u.login,
+              name: u.name || u.login,
+              avatarUrl: u.avatar_url || '',
+            };
+          }
+        }
+      } catch {
+        // Non-fatal profile metadata lookup
+      }
+
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      saveSessionToken(sessionId, tokenData.access_token, ghUser);
+      res.cookie(SESSION_COOKIE_NAME, sessionId, {
+        ...OAUTH_SESSION_COOKIE_OPTS,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err) {
+      console.error('GitHub OAuth callback error:', err);
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Kunde inte slutföra GitHub-inloggningen.'));
+    }
+  });
+
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const configured = Boolean(
+      process.env['GITHUB_CLIENT_ID'] && process.env['GITHUB_CLIENT_SECRET']
+    );
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const entry = getSessionEntry(sid);
+    res.json({
+      configured,
+      connected: Boolean(entry),
+      user: entry?.user || null,
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Otillåten källa (origin).' });
+      return;
+    }
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    deleteSessionToken(sid);
+    res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTS);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/github/repos', async (req: Request, res: Response) => {
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const token = getSessionToken(sid);
+    if (!token) {
+      res.status(401).json({ error: 'Logga in med GitHub för att hämta dina repos.' });
+      return;
+    }
+
+    try {
+      const allRepos: Array<{
+        id: number;
+        fullName: string;
+        owner: string;
+        name: string;
+        description: string;
+        isPrivate: boolean;
+        defaultBranch: string;
+        updatedAt: string;
+        language: string | null;
+        htmlUrl: string;
+      }> = [];
+
+      for (let page = 1; page <= 3; page += 1) {
+        const repoUrl = new URL('https://api.github.com/user/repos');
+        repoUrl.searchParams.set('per_page', '100');
+        repoUrl.searchParams.set('page', String(page));
+        repoUrl.searchParams.set('sort', 'updated');
+        repoUrl.searchParams.set('affiliation', 'owner,collaborator,organization_member');
+
+        const ghResp = await fetch(repoUrl, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'User-Agent': 'NordVard-Host',
+          },
+          signal: AbortSignal.timeout(12_000),
+          redirect: 'error',
+        });
+
+        if (ghResp.status === 401) {
+          deleteSessionToken(sid);
+          res.clearCookie(SESSION_COOKIE_NAME, OAUTH_SESSION_COOKIE_OPTS);
+          res.status(401).json({ error: 'GitHub-sessionen har gått ut. Logga in igen.' });
+          return;
+        }
+        if (!ghResp.ok) {
+          res.status(502).json({ error: `Kunde inte hämta repos från GitHub (HTTP ${ghResp.status}).` });
+          return;
+        }
+
+        const items = (await ghResp.json()) as Array<{
+          id: number;
+          full_name: string;
+          name: string;
+          owner?: { login?: string };
+          description?: string | null;
+          private?: boolean;
+          default_branch?: string;
+          updated_at?: string;
+          language?: string | null;
+          html_url?: string;
+        }>;
+
+        for (const item of items) {
+          allRepos.push({
+            id: item.id,
+            fullName: item.full_name,
+            owner: item.owner?.login || item.full_name.split('/')[0] || '',
+            name: item.name,
+            description: item.description || '',
+            isPrivate: Boolean(item.private),
+            defaultBranch: item.default_branch || 'main',
+            updatedAt: item.updated_at || '',
+            language: item.language || null,
+            htmlUrl: item.html_url || `https://github.com/${item.full_name}`,
+          });
+        }
+
+        if (items.length < 100) break;
+      }
+
+      res.json({ repos: allRepos });
+    } catch {
+      res.status(502).json({ error: 'Kunde inte nå GitHub API just nu. Försök igen.' });
+    }
+  });
 
   // ── Free Website Hosting API ──────────────────────────────────────────────
   app.get('/api/sites', (_req: Request, res: Response) => {
@@ -1110,7 +1370,8 @@ async function startServer() {
     owner: string,
     repo: string,
     branch: string,
-    filePath: string
+    filePath: string,
+    accessToken?: string | null
   ): Promise<string | null> {
     const safePath = safeRepoPath(filePath);
     if (!safePath) return null;
@@ -1118,14 +1379,28 @@ async function startServer() {
       .split('/')
       .map((seg) => encodeURIComponent(seg))
       .join('/');
-    const url = new URL(
-      `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${encodedPath}`
-    );
-    if (url.protocol !== 'https:' || url.hostname !== 'raw.githubusercontent.com') {
+
+    const url = accessToken
+      ? new URL(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`
+        )
+      : new URL(
+          `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${encodedPath}`
+        );
+
+    const allowedHost = accessToken ? 'api.github.com' : 'raw.githubusercontent.com';
+    if (url.protocol !== 'https:' || url.hostname !== allowedHost) {
       return null;
     }
+
+    const reqHeaders: Record<string, string> = { 'User-Agent': 'NordVard-Host' };
+    if (accessToken) {
+      reqHeaders.Authorization = `Bearer ${accessToken}`;
+      reqHeaders.Accept = 'application/vnd.github.raw+json';
+    }
+
     const resp = await fetch(url, {
-      headers: { 'User-Agent': 'NordVard-Host' },
+      headers: reqHeaders,
       signal: AbortSignal.timeout(12_000),
       redirect: 'error',
     });
@@ -1144,11 +1419,20 @@ async function startServer() {
       return;
     }
 
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const rawSessionToken = getSessionToken(sid);
+    // Strict CSRF check: only attach cookie-backed GitHub token on exact same-origin requests
+    const accessToken =
+      rawSessionToken && isAllowedRequestOrigin(req.headers.origin) ? rawSessionToken : null;
+
     const { owner, repo, branchFromUrl, subPathFromUrl } = target;
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
       'User-Agent': 'NordVard-Host',
     };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
 
     try {
       // 1. Read repository metadata (default branch + description)
@@ -1264,7 +1548,7 @@ async function startServer() {
         if (found) selectedFile = found;
       }
 
-      const rawHtml = await fetchGithubRaw(owner, repo, branch, selectedFile);
+      const rawHtml = await fetchGithubRaw(owner, repo, branch, selectedFile, accessToken);
       if (!rawHtml) {
         res.status(502).json({ error: `Kunde inte ladda ned ${selectedFile} från GitHub.` });
         return;
@@ -1288,7 +1572,7 @@ async function startServer() {
         const href = match[1];
         const resolvedCss = resolveRelativeRepoPath(selectedFile, href);
         if (!resolvedCss || !existingSet.has(resolvedCss)) continue;
-        const cssContent = await fetchGithubRaw(owner, repo, branch, resolvedCss);
+        const cssContent = await fetchGithubRaw(owner, repo, branch, resolvedCss, accessToken);
         if (cssContent !== null) {
           // Rewrite relative url(...) inside CSS to raw.githubusercontent.com
           const rewrittenCss = cssContent.replace(
@@ -1301,9 +1585,10 @@ async function startServer() {
             }
           );
           if (processedHtml.length + rewrittenCss.length < 720_000) {
+            const safeCss = rewrittenCss.replace(/<\/style/gi, '<\\/style');
             processedHtml = processedHtml.replace(
               fullTag,
-              `<style>/* ${resolvedCss} */\n${rewrittenCss}\n</style>`
+              () => `<style>/* ${resolvedCss} */\n${safeCss}\n</style>`
             );
             importedFiles.push(resolvedCss);
           }
@@ -1356,6 +1641,426 @@ async function startServer() {
         error: 'Kunde inte ansluta till GitHub just nu. Kontrollera adressen och försök igen.',
       });
     }
+  });
+
+  // ── Safe Public Website URL Importer (DNS-pinned SSRF protection) ─────────
+  const DOMAIN_RE =
+    /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+  const VERIFY_TOKEN_RE = /^[a-f0-9]{16,32}$/;
+
+  function isPrivateIpv4(ip: string): boolean {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b, c] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 127) return true; // Loopback 127.0.0.0/8
+    if (a === 169 && b === 254) return true; // Link-local / metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  function isPublicIpAddress(ip: string): boolean {
+    const family = net.isIP(ip);
+    if (family === 4) return !isPrivateIpv4(ip);
+    if (family === 6) {
+      const lower = ip.toLowerCase();
+      if (lower === '::' || lower === '::1') return false;
+      if (lower.startsWith('::ffff:')) {
+        const mapped = lower.slice(7);
+        if (net.isIP(mapped) === 4) return !isPrivateIpv4(mapped);
+        return false;
+      }
+      if (/^(fc|fd)[0-9a-f]{2}:/i.test(lower)) return false; // ULA fc00::/7
+      if (/^fe[89ab][0-9a-f]:/i.test(lower)) return false; // Link-local fe80::/10
+      if (/^ff[0-9a-f]{2}:/i.test(lower)) return false; // Multicast ff00::/8
+      if (lower.startsWith('2001:db8:')) return false; // Documentation
+      return true;
+    }
+    return false;
+  }
+
+  async function resolvePublicHost(
+    hostname: string
+  ): Promise<{ address: string; family: 4 | 6 } | null> {
+    const lower = hostname.toLowerCase().replace(/\.$/, '');
+    if (!lower || net.isIP(lower) !== 0) return null;
+    if (
+      lower === 'localhost' ||
+      lower.endsWith('.localhost') ||
+      lower.endsWith('.local') ||
+      lower.endsWith('.internal') ||
+      !lower.includes('.')
+    ) {
+      return null;
+    }
+    if (!DOMAIN_RE.test(lower)) return null;
+
+    const records = await Promise.race([
+      dns.promises.lookup(lower, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('DNS timeout')), 5000)
+      ),
+    ]);
+
+    if (!records || records.length === 0) return null;
+    for (const rec of records) {
+      if (!isPublicIpAddress(rec.address)) {
+        return null;
+      }
+    }
+    const preferred = records.find((r) => r.family === 4) || records[0];
+    return {
+      address: preferred.address,
+      family: preferred.family === 6 ? 6 : 4,
+    };
+  }
+
+  function safeParsePublicUrl(rawUrl: string): URL | null {
+    let trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    if (!/^https?:\/\//i.test(trimmed)) {
+      trimmed = `https://${trimmed}`;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
+    return parsed;
+  }
+
+  async function safePublicFetchText(
+    initialUrl: string,
+    allowedContentTypes: string[],
+    maxBytes: number
+  ): Promise<{ finalUrl: string; body: string; contentType: string }> {
+    let currentUrl = safeParsePublicUrl(initialUrl);
+    if (!currentUrl) {
+      throw new Error('Ogiltig webbadress. Ange en publik https://-adress.');
+    }
+
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const resolved = await resolvePublicHost(currentUrl.hostname);
+      if (!resolved) {
+        throw new Error('Endast publika domäner får importeras av säkerhetsskäl.');
+      }
+
+      const targetUrl = currentUrl;
+      const result = await new Promise<{
+        status: number;
+        headers: http.IncomingHttpHeaders;
+        body: string;
+      }>((resolve, reject) => {
+        const transport = targetUrl.protocol === 'https:' ? https : http;
+        const reqOut = transport.request(
+          targetUrl,
+          {
+            method: 'GET',
+            headers: {
+              'User-Agent': 'NordVard-Host/1.0',
+              Accept: allowedContentTypes.join(', '),
+              'Accept-Encoding': 'identity',
+            },
+            timeout: 10_000,
+            lookup: (_hostname, _opts, cb) => {
+              cb(null, resolved.address, resolved.family);
+            },
+          },
+          (resp) => {
+            const status = resp.statusCode || 0;
+            if (status >= 300 && status < 400 && resp.headers.location) {
+              resp.resume();
+              resolve({ status, headers: resp.headers, body: '' });
+              return;
+            }
+            if (status < 200 || status >= 300) {
+              resp.resume();
+              reject(new Error(`Kunde inte hämta sidan (HTTP ${status}).`));
+              return;
+            }
+            const ct = String(resp.headers['content-type'] || '').toLowerCase();
+            if (!allowedContentTypes.some((allowed) => ct.includes(allowed))) {
+              resp.resume();
+              reject(new Error('Adressen svarade inte med en giltig HTML- eller CSS-fil.'));
+              return;
+            }
+
+            const chunks: Buffer[] = [];
+            let total = 0;
+            resp.on('data', (chunk: Buffer) => {
+              total += chunk.length;
+              if (total > maxBytes) {
+                resp.destroy();
+                reject(new Error('Sidan är för stor (max 700 KB).'));
+                return;
+              }
+              chunks.push(chunk);
+            });
+            resp.on('end', () => {
+              resolve({
+                status,
+                headers: resp.headers,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+            resp.on('error', reject);
+          }
+        );
+        reqOut.on('timeout', () => {
+          reqOut.destroy(new Error('Tidsgränsen för anslutningen överskreds.'));
+        });
+        reqOut.on('error', reject);
+        reqOut.end();
+      });
+
+      if (result.status >= 300 && result.status < 400 && result.headers.location) {
+        if (hop === 3) {
+          throw new Error('För många omdirigeringar på den angivna adressen.');
+        }
+        const nextUrl = new URL(result.headers.location, targetUrl);
+        if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+          throw new Error('Ogiltig omdirigering.');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      return {
+        finalUrl: targetUrl.toString(),
+        body: result.body,
+        contentType: String(result.headers['content-type'] || ''),
+      };
+    }
+
+    throw new Error('Kunde inte hämta webbsidan.');
+  }
+
+  function toAbsoluteSafeUrl(ref: string, baseUrl: string): string | null {
+    const trimmed = ref.trim();
+    if (!trimmed || /^(data:|blob:|mailto:|tel:|javascript:|#)/i.test(trimmed)) {
+      return null;
+    }
+    try {
+      const abs = new URL(trimmed, baseUrl);
+      if (abs.protocol !== 'https:' && abs.protocol !== 'http:') return null;
+      return abs.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  app.post('/api/site/import-url', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 400) {
+      res.status(400).json({ error: 'Ange en giltig webbadress, t.ex. https://exempel.se.' });
+      return;
+    }
+
+    try {
+      const fetched = await safePublicFetchText(
+        rawUrl,
+        ['text/html', 'application/xhtml+xml'],
+        700_000
+      );
+      const finalUrl = fetched.finalUrl;
+      const finalParsed = new URL(finalUrl);
+      let processedHtml = fetched.body;
+      const importedAssets: string[] = [finalUrl];
+
+      // Strip <base> tags so relative URL rewriting remains deterministic
+      processedHtml = processedHtml.replace(/<base\b[^>]*>/gi, '');
+
+      // Inline up to 4 same-origin linked CSS stylesheets
+      const cssMatches = [
+        ...Array.from(
+          processedHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi)
+        ),
+        ...Array.from(
+          processedHtml.matchAll(/<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']stylesheet["'][^>]*>/gi)
+        ),
+      ].slice(0, 4);
+
+      for (const match of cssMatches) {
+        const fullTag = match[0];
+        const absCss = toAbsoluteSafeUrl(match[1], finalUrl);
+        if (!absCss) continue;
+        try {
+          const cssUrl = new URL(absCss);
+          if (cssUrl.origin !== finalParsed.origin) {
+            processedHtml = processedHtml.replace(fullTag, () =>
+              fullTag.replace(match[1], absCss)
+            );
+            continue;
+          }
+          const cssFetched = await safePublicFetchText(absCss, ['text/css'], 200_000);
+          const rewrittenCss = cssFetched.body
+            .replace(/url\((['"]?)([^'")]+)\1\)/gi, (whole, quote: string, assetRef: string) => {
+              const absAsset = toAbsoluteSafeUrl(assetRef, absCss);
+              return absAsset ? `url(${quote}${absAsset}${quote})` : whole;
+            })
+            .replace(/<\/style/gi, '<\\/style');
+          if (processedHtml.length + rewrittenCss.length < 720_000) {
+            processedHtml = processedHtml.replace(
+              fullTag,
+              () => `<style>/* ${cssUrl.pathname} */\n${rewrittenCss}\n</style>`
+            );
+            importedAssets.push(cssUrl.pathname || absCss);
+          }
+        } catch {
+          // Keep absolute link fallback if stylesheet fails to inline
+          processedHtml = processedHtml.replace(fullTag, () =>
+            fullTag.replace(match[1], absCss)
+          );
+        }
+      }
+
+      // Rewrite relative src, poster, and srcset media attributes to absolute URLs
+      processedHtml = processedHtml.replace(
+        /\b(src|poster)=["']([^"']+)["']/gi,
+        (whole, attr: string, ref: string) => {
+          const abs = toAbsoluteSafeUrl(ref, finalUrl);
+          return abs ? `${attr}="${abs}"` : whole;
+        }
+      );
+
+      // Rewrite relative <a href="..."> links to absolute URLs
+      processedHtml = processedHtml.replace(
+        /(<a\b[^>]*\bhref=)(["'])([^"']+)\2/gi,
+        (whole, prefix: string, quote: string, ref: string) => {
+          if (ref.startsWith('#')) return whole;
+          const abs = toAbsoluteSafeUrl(ref, finalUrl);
+          return abs ? `${prefix}${quote}${abs}${quote}` : whole;
+        }
+      );
+
+      if (processedHtml.length > 745_000) {
+        res.status(413).json({
+          error: 'Webbsidan överskrider 745 KB och kunde inte sparas permanent i molnet.',
+        });
+        return;
+      }
+
+      const titleMatch = processedHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const descMatch = processedHtml.match(
+        /<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']*)["'][^>]*>/i
+      );
+      const hostSlug = normalizeSlug(finalParsed.hostname.replace(/^www\./i, '').split('.')[0]);
+
+      res.json({
+        title: (titleMatch?.[1]?.replace(/\s+/g, ' ').trim() || finalParsed.hostname).slice(0, 100),
+        slug: hostSlug || 'kopplad-sida',
+        description: (
+          descMatch?.[1]?.replace(/\s+/g, ' ').trim() ||
+          `Kopplad från ${finalParsed.hostname}.`
+        ).slice(0, 260),
+        html: processedHtml,
+        sourceUrl: finalUrl,
+        hostname: finalParsed.hostname,
+        importedAssets,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Kunde inte hämta webbsidan. Kontrollera adressen och försök igen.',
+      });
+    }
+  });
+
+  // ── Live Custom Domain DNS Verification ───────────────────────────────────
+  app.post('/api/domains/verify', async (req: Request, res: Response) => {
+    const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain : '';
+    const cleanDomain = rawDomain
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .replace(/\.$/, '');
+    const verifyToken =
+      typeof req.body?.verifyToken === 'string' ? req.body.verifyToken.trim().toLowerCase() : '';
+    const rawExpectedHost =
+      typeof req.body?.expectedHost === 'string' ? req.body.expectedHost.trim().toLowerCase() : '';
+    const expectedHost = rawExpectedHost
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .replace(/:\d+$/, '');
+
+    if (!DOMAIN_RE.test(cleanDomain) || net.isIP(cleanDomain) !== 0) {
+      res.status(400).json({ error: 'Ange en giltig domän, t.ex. minsida.se eller www.minsida.se.' });
+      return;
+    }
+    if (
+      cleanDomain.endsWith('.local') ||
+      cleanDomain.endsWith('.internal') ||
+      cleanDomain.endsWith('.localhost')
+    ) {
+      res.status(400).json({ error: 'Interna adresser kan inte verifieras.' });
+      return;
+    }
+    if (!VERIFY_TOKEN_RE.test(verifyToken)) {
+      res.status(400).json({ error: 'Ogiltig verifieringskod.' });
+      return;
+    }
+
+    const withTimeout = <T,>(promise: Promise<T>): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000)),
+      ]);
+
+    const txtHost = `_nordvard.${cleanDomain}`;
+    const expectedTxtValue = `nordvard-verify=${verifyToken}`;
+
+    const [cnameRes, txtRes, apexTxtRes, aRes] = await Promise.allSettled([
+      withTimeout(dns.promises.resolveCname(cleanDomain)),
+      withTimeout(dns.promises.resolveTxt(txtHost)),
+      withTimeout(dns.promises.resolveTxt(cleanDomain)),
+      withTimeout(dns.promises.resolve4(cleanDomain)),
+    ]);
+
+    const foundCnames =
+      cnameRes.status === 'fulfilled'
+        ? cnameRes.value.map((c) => c.toLowerCase().replace(/\.$/, ''))
+        : [];
+    const foundTxt = [
+      ...(txtRes.status === 'fulfilled' ? txtRes.value.map((parts) => parts.join('')) : []),
+      ...(apexTxtRes.status === 'fulfilled'
+        ? apexTxtRes.value.map((parts) => parts.join(''))
+        : []),
+    ];
+    const foundA = aRes.status === 'fulfilled' ? aRes.value : [];
+
+    const txtOk = foundTxt.some((entry) => entry.trim() === expectedTxtValue);
+    const cnameOk = expectedHost
+      ? foundCnames.some((c) => c === expectedHost || c.endsWith(`.${expectedHost}`))
+      : foundCnames.length > 0;
+
+    res.json({
+      domain: cleanDomain,
+      verified: txtOk,
+      txtOk,
+      cnameOk,
+      expectedHost: expectedHost || req.hostname,
+      foundCnames: foundCnames.slice(0, 5),
+      foundA: foundA.slice(0, 5),
+      foundTxt: foundTxt.filter((t) => t.startsWith('nordvard-')).slice(0, 5),
+      checkedAt: new Date().toISOString(),
+    });
   });
 
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────

@@ -65,6 +65,51 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp when the site was last modified."
+        },
+        "sourceType": {
+          "type": "string",
+          "description": "How this website was created or connected.",
+          "enum": ["ai", "html", "github", "url", "template"]
+        },
+        "sourceUrl": {
+          "type": "string",
+          "description": "Original public website or repository URL connected to this hosted site.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "githubRepo": {
+          "type": "string",
+          "description": "Connected GitHub repository in owner/repo format for one-click sync.",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "githubBranch": {
+          "type": "string",
+          "description": "Connected GitHub branch name.",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "githubPath": {
+          "type": "string",
+          "description": "Selected HTML file path within the connected GitHub repository.",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "customDomain": {
+          "type": "string",
+          "description": "Optional custom domain linked to this hosted NordVärd site.",
+          "minLength": 0,
+          "maxLength": 253
+        },
+        "domainVerified": {
+          "type": "boolean",
+          "description": "Whether DNS ownership TXT verification succeeded for customDomain."
+        },
+        "domainVerifyToken": {
+          "type": "string",
+          "description": "Hex verification token used in _nordvard TXT DNS record.",
+          "minLength": 0,
+          "maxLength": 32
         }
       },
       "required": [

@@ -2,6 +2,8 @@ export type NavTab = 'overview' | 'sites' | 'video' | 'templates';
 
 export type SiteCategory = 'Portfölj' | 'Restaurang' | 'Företag' | 'Produkt' | 'Övrigt';
 
+export type SiteSourceType = 'ai' | 'html' | 'github' | 'url' | 'template';
+
 export interface HostedSite {
   slug: string;
   title: string;
@@ -14,6 +16,14 @@ export interface HostedSite {
   thumbnailUrl?: string;
   ownerId?: string;
   isPublic?: boolean;
+  sourceType?: SiteSourceType;
+  sourceUrl?: string;
+  githubRepo?: string;
+  githubBranch?: string;
+  githubPath?: string;
+  customDomain?: string;
+  domainVerified?: boolean;
+  domainVerifyToken?: string;
 }
 
 export interface HostedVideo {
