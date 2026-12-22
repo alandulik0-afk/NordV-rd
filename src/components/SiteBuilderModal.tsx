@@ -3,6 +3,7 @@ import {
   Check,
   Code2,
   Film,
+  GitBranch,
   Loader2,
   LogIn,
   Monitor,
@@ -20,6 +21,7 @@ interface SiteBuilderModalProps {
   initialTemplate?: SiteTemplate | null;
   initialVideoEmbed?: HostedVideo | null;
   initialPrompt?: string;
+  initialMode?: 'ai' | 'github' | 'code';
   user: User | null;
   onSignIn: () => Promise<User | null>;
   videos: HostedVideo[];
@@ -71,6 +73,7 @@ export function SiteBuilderModal({
   initialTemplate,
   initialVideoEmbed,
   initialPrompt,
+  initialMode,
   user,
   onSignIn,
   videos,
@@ -81,9 +84,17 @@ export function SiteBuilderModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const autoRanRef = useRef(false);
 
-  const [mode, setMode] = useState<'ai' | 'code'>(
-    initialSite || initialTemplate || initialVideoEmbed ? 'code' : 'ai'
+  const [mode, setMode] = useState<'ai' | 'github' | 'code'>(
+    initialMode || (initialSite || initialTemplate || initialVideoEmbed ? 'code' : 'ai')
   );
+
+  // GitHub import state
+  const [githubUrl, setGithubUrl] = useState('');
+  const [githubBranch, setGithubBranch] = useState('');
+  const [githubHtmlFiles, setGithubHtmlFiles] = useState<string[]>([]);
+  const [githubSelectedFile, setGithubSelectedFile] = useState('');
+  const [githubImportedFiles, setGithubImportedFiles] = useState<string[]>([]);
+  const [isImportingGithub, setIsImportingGithub] = useState(false);
   const [title, setTitle] = useState(
     initialSite?.title || initialTemplate?.title || initialVideoEmbed?.title || ''
   );
@@ -230,6 +241,48 @@ export function SiteBuilderModal({
     }
   };
 
+  const handleGithubImport = async (overrideFile?: string) => {
+    if (!githubUrl.trim()) {
+      setError('Klistra in en GitHub-adress, t.ex. https://github.com/anvandare/projekt.');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setIsImportingGithub(true);
+    try {
+      const res = await fetch('/api/github/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoUrl: githubUrl.trim(),
+          branch: githubBranch.trim() || undefined,
+          filePath: overrideFile || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Kunde inte importera från GitHub.');
+      }
+      setHtml(data.html);
+      setTitle(data.title || title || 'GitHub-webbsida');
+      if (!isEditing && !slugTouched) {
+        setSlug(slugify(data.slug || data.repo || 'github-sida'));
+      }
+      if (data.description) setDescription(data.description);
+      setGithubBranch(data.branch || '');
+      setGithubHtmlFiles(Array.isArray(data.htmlFiles) ? data.htmlFiles : []);
+      setGithubSelectedFile(data.selectedFile || '');
+      setGithubImportedFiles(Array.isArray(data.importedFiles) ? data.importedFiles : []);
+      setNotice(
+        `Importerade ${data.importedFiles?.length || 1} fil(er) från ${data.owner}/${data.repo} (${data.branch}). Granska och klicka på Publicera i molnet.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'GitHub-importen misslyckades.');
+    } finally {
+      setIsImportingGithub(false);
+    }
+  };
+
   const handlePublish = async () => {
     const cleanTitle = title.trim();
     const cleanSlug = slugify(slug || cleanTitle);
@@ -311,6 +364,16 @@ export function SiteBuilderModal({
               </button>
               <button
                 type="button"
+                onClick={() => setMode('github')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded cursor-pointer whitespace-nowrap ${
+                  mode === 'github' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                <GitBranch className="w-3.5 h-3.5" />
+                GitHub
+              </button>
+              <button
+                type="button"
                 onClick={() => setMode('code')}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded cursor-pointer whitespace-nowrap ${
                   mode === 'code' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
@@ -388,7 +451,16 @@ export function SiteBuilderModal({
                   mode === 'ai' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                 }`}
               >
-                Bygg med AI
+                AI
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('github')}
+                className={`flex-1 py-1.5 text-xs font-medium rounded cursor-pointer ${
+                  mode === 'github' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                }`}
+              >
+                GitHub
               </button>
               <button
                 type="button"
@@ -397,11 +469,107 @@ export function SiteBuilderModal({
                   mode === 'code' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                 }`}
               >
-                HTML & Inställningar
+                HTML
               </button>
             </div>
 
-            {mode === 'ai' ? (
+            {mode === 'github' ? (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-900 mb-1.5">
+                    Importera webbsida från GitHub
+                  </label>
+                  <p className="text-xs text-slate-600 mb-3 leading-relaxed">
+                    Klistra in adressen till ett publikt GitHub-repo. Vi hämtar automatiskt
+                    HTML-filen, bakar in länkade CSS-filer och kopplar bildadresser så sidan
+                    fungerar direkt under <span className="font-mono text-slate-800">/s/ditt-namn</span>.
+                  </p>
+                  <input
+                    type="text"
+                    value={githubUrl}
+                    onChange={(e) => setGithubUrl(e.target.value)}
+                    placeholder="https://github.com/anvandare/mitt-projekt"
+                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-md font-mono text-slate-900 placeholder:text-slate-400 placeholder:font-sans focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Branch (valfritt — standardbranch används automatiskt)
+                  </label>
+                  <input
+                    type="text"
+                    value={githubBranch}
+                    onChange={(e) => setGithubBranch(e.target.value)}
+                    placeholder="main"
+                    className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleGithubImport()}
+                  disabled={isImportingGithub}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-60"
+                >
+                  {isImportingGithub ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Hämtar filer från GitHub...
+                    </>
+                  ) : (
+                    <>
+                      <GitBranch className="w-4 h-4" />
+                      Hämta filer från GitHub
+                    </>
+                  )}
+                </button>
+
+                {githubHtmlFiles.length > 1 && (
+                  <div className="pt-3 border-t border-slate-200 space-y-2">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Välj HTML-sida att importera ({githubHtmlFiles.length} hittades)
+                    </label>
+                    <select
+                      value={githubSelectedFile}
+                      onChange={(e) => {
+                        setGithubSelectedFile(e.target.value);
+                        handleGithubImport(e.target.value);
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                    >
+                      {githubHtmlFiles.map((file) => (
+                        <option key={file} value={file}>
+                          {file}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {githubImportedFiles.length > 0 && (
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                    <div className="text-xs font-medium text-slate-900">
+                      Importerade filer ({githubImportedFiles.length})
+                    </div>
+                    <ul className="space-y-1 text-xs font-mono text-slate-600 max-h-40 overflow-y-auto">
+                      {githubImportedFiles.map((f) => (
+                        <li key={f} className="truncate">
+                          {f}
+                        </li>
+                      ))}
+                    </ul>
+                    <button
+                      type="button"
+                      onClick={() => setMode('code')}
+                      className="pt-1 text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                    >
+                      Redigera adress och HTML-kod
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : mode === 'ai' ? (
               <div className="space-y-4">
                 <div>
                   <label className="block text-sm font-medium text-slate-900 mb-1.5">

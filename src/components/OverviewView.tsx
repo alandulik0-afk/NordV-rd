@@ -10,6 +10,7 @@ interface OverviewViewProps {
   onNavigate: (tab: NavTab) => void;
   onCreateSite: () => void;
   onQuickAiBuild: (prompt: string) => void;
+  onImportGithub: () => void;
   onPreviewSite: (site: HostedSite) => void;
   onUseTemplate: (template: SiteTemplate) => void;
 }
@@ -21,6 +22,7 @@ export function OverviewView({
   onNavigate,
   onCreateSite,
   onQuickAiBuild,
+  onImportGithub,
   onPreviewSite,
   onUseTemplate,
 }: OverviewViewProps) {
@@ -49,7 +51,7 @@ export function OverviewView({
             <p className="mt-5 text-[16px] leading-relaxed text-slate-600 max-w-[520px]">
               Beskriv webbsidan du vill ha så bygger AI den direkt. Publicera den gratis i molnet
               med egen länk under <span className="font-mono text-sm text-slate-800">/s/ditt-namn</span>{' '}
-              — och skapa AI-video i videostudion.
+              — eller importera filer från GitHub.
             </p>
 
             {/* Direct AI website creator input on landing page */}
@@ -76,10 +78,10 @@ export function OverviewView({
             <div className="mt-5 flex flex-wrap items-center gap-5 text-sm">
               <button
                 type="button"
-                onClick={onCreateSite}
+                onClick={onImportGithub}
                 className="font-medium text-slate-700 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
               >
-                Ladda upp HTML eller välj mall
+                Importera från GitHub
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
               <button

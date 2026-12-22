@@ -45,6 +45,7 @@ function WorkspaceApp() {
     template?: SiteTemplate | null;
     videoEmbed?: HostedVideo | null;
     initialPrompt?: string;
+    initialMode?: 'ai' | 'github' | 'code';
   }>({ open: false });
 
   const [previewState, setPreviewState] = useState<{
@@ -197,7 +198,10 @@ function WorkspaceApp() {
             onNavigate={setActiveTab}
             onCreateSite={() => setBuilderState({ open: true })}
             onQuickAiBuild={(promptText) =>
-              setBuilderState({ open: true, initialPrompt: promptText })
+              setBuilderState({ open: true, initialPrompt: promptText, initialMode: 'ai' })
+            }
+            onImportGithub={() =>
+              setBuilderState({ open: true, initialMode: 'github' })
             }
             onPreviewSite={(site) =>
               setPreviewState({
@@ -306,6 +310,7 @@ function WorkspaceApp() {
           initialTemplate={builderState.template}
           initialVideoEmbed={builderState.videoEmbed}
           initialPrompt={builderState.initialPrompt}
+          initialMode={builderState.initialMode}
           user={user}
           onSignIn={handleSignIn}
           videos={videos}

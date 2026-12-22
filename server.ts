@@ -1027,6 +1027,337 @@ async function startServer() {
     }
   );
 
+  // ── Public GitHub Repository Importer ─────────────────────────────────────
+  function parseGithubTarget(rawRepo: unknown): {
+    owner: string;
+    repo: string;
+    branchFromUrl?: string;
+    subPathFromUrl?: string;
+  } | null {
+    if (typeof rawRepo !== 'string') return null;
+    const trimmed = rawRepo.trim().replace(/\.git$/i, '');
+    if (!trimmed) return null;
+
+    let owner = '';
+    let repo = '';
+    let branchFromUrl: string | undefined;
+    let subPathFromUrl: string | undefined;
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return null;
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      const host = parsed.hostname.toLowerCase();
+      if (host !== 'github.com' && host !== 'www.github.com') return null;
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (parts.length < 2) return null;
+      owner = parts[0];
+      repo = parts[1];
+      if (parts[2] === 'tree' && parts[3]) {
+        branchFromUrl = parts[3];
+        if (parts.length > 4) {
+          subPathFromUrl = parts.slice(4).join('/');
+        }
+      }
+    } else {
+      const parts = trimmed.replace(/^\/+|\/+$/g, '').split('/');
+      if (parts.length < 2) return null;
+      owner = parts[0];
+      repo = parts[1];
+    }
+
+    if (!/^[a-zA-Z0-9-]{1,39}$/.test(owner)) return null;
+    if (
+      !/^[a-zA-Z0-9._-]{1,100}$/.test(repo) ||
+      repo === '.' ||
+      repo === '..' ||
+      repo.includes('..')
+    ) {
+      return null;
+    }
+    return { owner, repo, branchFromUrl, subPathFromUrl };
+  }
+
+  function safeRepoPath(p: string): string | null {
+    const cleaned = p.replace(/^\/+|\/+$/g, '');
+    if (!cleaned) return '';
+    if (cleaned.includes('..') || cleaned.includes('\\') || cleaned.length > 240) return null;
+    if (!/^[a-zA-Z0-9._\/-]+$/.test(cleaned)) return null;
+    return cleaned;
+  }
+
+  function resolveRelativeRepoPath(baseFile: string, ref: string): string | null {
+    const cleanRef = ref.split('#')[0].split('?')[0].trim();
+    if (
+      !cleanRef ||
+      /^(https?:|data:|blob:|mailto:|tel:|\/\/)/i.test(cleanRef)
+    ) {
+      return null;
+    }
+    const baseDir = path.posix.dirname(baseFile);
+    const joined = cleanRef.startsWith('/')
+      ? path.posix.normalize(cleanRef.slice(1))
+      : path.posix.normalize(baseDir === '.' ? cleanRef : `${baseDir}/${cleanRef}`);
+    if (joined.startsWith('..') || joined.includes('..')) return null;
+    return joined;
+  }
+
+  async function fetchGithubRaw(
+    owner: string,
+    repo: string,
+    branch: string,
+    filePath: string
+  ): Promise<string | null> {
+    const safePath = safeRepoPath(filePath);
+    if (!safePath) return null;
+    const encodedPath = safePath
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const url = new URL(
+      `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${encodedPath}`
+    );
+    if (url.protocol !== 'https:' || url.hostname !== 'raw.githubusercontent.com') {
+      return null;
+    }
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'NordVard-Host' },
+      signal: AbortSignal.timeout(12_000),
+      redirect: 'error',
+    });
+    if (!resp.ok) return null;
+    const text = await resp.text();
+    return text.length <= 700_000 ? text : null;
+  }
+
+  app.post('/api/github/import', async (req: Request, res: Response) => {
+    const { repoUrl, branch: requestedBranch, filePath: requestedFile } = req.body ?? {};
+    const target = parseGithubTarget(repoUrl);
+    if (!target) {
+      res.status(400).json({
+        error: 'Ange en giltig GitHub-adress, t.ex. https://github.com/anvandare/projekt eller anvandare/projekt.',
+      });
+      return;
+    }
+
+    const { owner, repo, branchFromUrl, subPathFromUrl } = target;
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'NordVard-Host',
+    };
+
+    try {
+      // 1. Read repository metadata (default branch + description)
+      const metaUrl = new URL(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+      );
+      if (metaUrl.protocol !== 'https:' || metaUrl.hostname !== 'api.github.com') {
+        res.status(400).json({ error: 'Ogiltig GitHub-adress.' });
+        return;
+      }
+
+      const metaResp = await fetch(metaUrl, {
+        headers,
+        signal: AbortSignal.timeout(12_000),
+        redirect: 'error',
+      });
+
+      if (metaResp.status === 404) {
+        res.status(404).json({
+          error: 'GitHub-repot hittades inte. Kontrollera att adressen stämmer och att repot är publikt.',
+        });
+        return;
+      }
+      if (metaResp.status === 403 || metaResp.status === 429) {
+        res.status(429).json({
+          error: 'GitHubs temporära gräns för förfrågningar nåddes. Försök igen om en stund.',
+        });
+        return;
+      }
+      if (!metaResp.ok) {
+        res.status(502).json({ error: `Kunde inte läsa GitHub-repot (HTTP ${metaResp.status}).` });
+        return;
+      }
+
+      const meta = (await metaResp.json()) as {
+        default_branch?: string;
+        description?: string | null;
+        name?: string;
+      };
+
+      const candidateBranch =
+        (typeof requestedBranch === 'string' && requestedBranch.trim()) ||
+        branchFromUrl ||
+        meta.default_branch ||
+        'main';
+      const branch = safeRepoPath(candidateBranch);
+      if (!branch) {
+        res.status(400).json({ error: 'Ogiltigt branchnamn.' });
+        return;
+      }
+
+      // 2. List repository files via Git Trees API
+      const treeUrl = new URL(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`
+      );
+      if (treeUrl.protocol !== 'https:' || treeUrl.hostname !== 'api.github.com') {
+        res.status(400).json({ error: 'Ogiltig GitHub-adress.' });
+        return;
+      }
+
+      const treeResp = await fetch(treeUrl, {
+        headers,
+        signal: AbortSignal.timeout(12_000),
+        redirect: 'error',
+      });
+      if (!treeResp.ok) {
+        res.status(treeResp.status === 404 ? 404 : 502).json({
+          error: `Kunde inte lista filer i branchen "${branch}".`,
+        });
+        return;
+      }
+
+      const treeData = (await treeResp.json()) as {
+        tree?: Array<{ path: string; type: string; size?: number }>;
+      };
+      const allBlobs = (treeData.tree || []).filter(
+        (item) => item.type === 'blob' && typeof item.path === 'string'
+      );
+
+      const safeSub = subPathFromUrl ? safeRepoPath(subPathFromUrl) : '';
+      const scopedBlobs = safeSub
+        ? allBlobs.filter((item) => item.path.startsWith(`${safeSub}/`))
+        : allBlobs;
+
+      const htmlFiles = scopedBlobs
+        .map((item) => item.path)
+        .filter((p) => /\.html?$/i.test(p) && !p.includes('node_modules/'))
+        .slice(0, 60);
+
+      if (htmlFiles.length === 0) {
+        res.status(404).json({
+          error:
+            'Hittade ingen .html-fil i repot. Kontrollera att repot innehåller en färdig webbsida (t.ex. index.html eller dist/index.html).',
+        });
+        return;
+      }
+
+      // Pick requested file or prioritize root/dist/public index.html
+      let selectedFile = htmlFiles[0];
+      if (typeof requestedFile === 'string' && htmlFiles.includes(requestedFile.trim())) {
+        selectedFile = requestedFile.trim();
+      } else {
+        const preferred = [
+          'index.html',
+          'public/index.html',
+          'dist/index.html',
+          'docs/index.html',
+          'src/index.html',
+        ];
+        const found =
+          preferred.find((p) => htmlFiles.includes(p)) ||
+          htmlFiles.find((p) => path.posix.basename(p).toLowerCase() === 'index.html');
+        if (found) selectedFile = found;
+      }
+
+      const rawHtml = await fetchGithubRaw(owner, repo, branch, selectedFile);
+      if (!rawHtml) {
+        res.status(502).json({ error: `Kunde inte ladda ned ${selectedFile} från GitHub.` });
+        return;
+      }
+
+      const importedFiles: string[] = [selectedFile];
+      const existingSet = new Set(allBlobs.map((b) => b.path));
+
+      // 3. Inline linked local CSS stylesheets (up to 6 stylesheets)
+      let processedHtml = rawHtml;
+      const cssLinkMatches = Array.from(
+        rawHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi)
+      );
+      const cssLinkMatchesRev = Array.from(
+        rawHtml.matchAll(/<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']stylesheet["'][^>]*>/gi)
+      );
+      const allCssMatches = [...cssLinkMatches, ...cssLinkMatchesRev].slice(0, 6);
+
+      for (const match of allCssMatches) {
+        const fullTag = match[0];
+        const href = match[1];
+        const resolvedCss = resolveRelativeRepoPath(selectedFile, href);
+        if (!resolvedCss || !existingSet.has(resolvedCss)) continue;
+        const cssContent = await fetchGithubRaw(owner, repo, branch, resolvedCss);
+        if (cssContent !== null) {
+          // Rewrite relative url(...) inside CSS to raw.githubusercontent.com
+          const rewrittenCss = cssContent.replace(
+            /url\((['"]?)([^'")]+)\1\)/gi,
+            (whole, quote: string, assetRef: string) => {
+              const resolvedAsset = resolveRelativeRepoPath(resolvedCss, assetRef);
+              if (!resolvedAsset || !existingSet.has(resolvedAsset)) return whole;
+              const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${resolvedAsset.split('/').map(encodeURIComponent).join('/')}`;
+              return `url(${quote}${rawUrl}${quote})`;
+            }
+          );
+          if (processedHtml.length + rewrittenCss.length < 720_000) {
+            processedHtml = processedHtml.replace(
+              fullTag,
+              `<style>/* ${resolvedCss} */\n${rewrittenCss}\n</style>`
+            );
+            importedFiles.push(resolvedCss);
+          }
+        }
+      }
+
+      // 4. Rewrite relative image/poster/src attributes to raw.githubusercontent.com
+      processedHtml = processedHtml.replace(
+        /\b(src|poster)=["']([^"']+)["']/gi,
+        (whole, attr: string, ref: string) => {
+          const resolvedAsset = resolveRelativeRepoPath(selectedFile, ref);
+          if (!resolvedAsset || !existingSet.has(resolvedAsset)) return whole;
+          if (!/\.(png|jpe?g|webp|gif|svg|avif|mp4|webm)$/i.test(resolvedAsset)) return whole;
+          const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${resolvedAsset.split('/').map(encodeURIComponent).join('/')}`;
+          if (!importedFiles.includes(resolvedAsset) && importedFiles.length < 20) {
+            importedFiles.push(resolvedAsset);
+          }
+          return `${attr}="${rawUrl}"`;
+        }
+      );
+
+      // 5. Extract <title> from HTML if present
+      const titleMatch = processedHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const extractedTitle = titleMatch?.[1]?.replace(/\s+/g, ' ').trim();
+
+      if (processedHtml.length > 745_000) {
+        res.status(413).json({
+          error: 'Den sammanslagna sidan överskrider 745 KB. Välj en mindre HTML-fil eller färre stilmallar.',
+        });
+        return;
+      }
+
+      res.json({
+        title: (extractedTitle || meta.name || repo).slice(0, 100),
+        slug: normalizeSlug(repo),
+        description: (meta.description || `Importerad från github.com/${owner}/${repo}.`).slice(
+          0,
+          260
+        ),
+        html: processedHtml,
+        branch,
+        htmlFiles,
+        selectedFile,
+        importedFiles,
+        owner,
+        repo,
+      });
+    } catch {
+      res.status(502).json({
+        error: 'Kunde inte ansluta till GitHub just nu. Kontrollera adressen och försök igen.',
+      });
+    }
+  });
+
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
   if (!isProduction) {
     const vite = await createViteServer({
