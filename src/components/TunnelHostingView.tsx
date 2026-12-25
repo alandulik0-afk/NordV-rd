@@ -448,6 +448,13 @@ export function TunnelHostingView({
     setVpnError(null);
     setVpnChecking(true);
     setVpnInputUrl(normalized);
+    // Load the sandboxed VPN iframe immediately in parallel with the lightweight status check
+    setVpnActiveUrl(normalized);
+    setVpnReloadKey((k) => k + 1);
+    if (pushHistory) {
+      setVpnNavStack((prev) => [...prev.slice(0, vpnNavIndex + 1), normalized]);
+      setVpnNavIndex((prev) => prev + 1);
+    }
 
     try {
       const res = await fetch('/api/vpn/check', {
@@ -460,14 +467,8 @@ export function TunnelHostingView({
         throw new Error(data.error || 'Kunde inte nå webbsidan via Website VPN.');
       }
       setVpnCheck(data as VpnCheckResult);
-      setVpnActiveUrl(data.finalUrl);
       setVpnInputUrl(data.finalUrl);
-      setVpnReloadKey((k) => k + 1);
       saveVpnHistory(data.finalUrl, data.title);
-      if (pushHistory) {
-        setVpnNavStack((prev) => [...prev.slice(0, vpnNavIndex + 1), data.finalUrl]);
-        setVpnNavIndex((prev) => prev + 1);
-      }
     } catch (err) {
       setVpnCheck(null);
       setVpnError(err instanceof Error ? err.message : 'Anslutningen via Website VPN misslyckades.');

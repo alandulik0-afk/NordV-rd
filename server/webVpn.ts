@@ -404,13 +404,9 @@ export function registerWebVpnRoutes(app: Express, deps: { getAppOrigin: () => s
       return;
     }
     try {
-      const result = await fetchPublicViaServer(rawUrl, MAX_VPN_HTML_BYTES, 'GET');
-      const isHtml = result.contentType.toLowerCase().includes('text/html');
-      let title = '';
-      if (isHtml) {
-        const text = result.buffer.toString('utf8');
-        const match = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-        title = match?.[1]?.replace(/\s+/g, ' ').trim().slice(0, 120) || '';
+      let result = await fetchPublicViaServer(rawUrl, MAX_VPN_HTML_BYTES, 'HEAD');
+      if (result.statusCode === 405 || result.statusCode === 403 || result.statusCode === 0) {
+        result = await fetchPublicViaServer(rawUrl, 128_000, 'GET');
       }
       const parsedFinal = new URL(result.finalUrl);
       res.json({
@@ -422,7 +418,7 @@ export function registerWebVpnRoutes(app: Express, deps: { getAppOrigin: () => s
         contentType: result.contentType.split(';')[0],
         latencyMs: result.latencyMs,
         sizeBytes: result.buffer.length,
-        title: title || parsedFinal.hostname,
+        title: parsedFinal.hostname,
       });
     } catch (err) {
       res.status(400).json({

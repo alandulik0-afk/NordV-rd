@@ -571,8 +571,11 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
     state.monitors.unshift(monitor);
     writeState(state);
 
-    const updated = (await runMonitorCheck(monitor.id)) || monitor;
-    res.status(201).json({ monitor: updated });
+    // Respond immediately; run the first live probe in the background so UI never stalls
+    setImmediate(() => {
+      void runMonitorCheck(monitor.id);
+    });
+    res.status(201).json({ monitor });
   });
 
   app.post('/api/monitors/:id/check', async (req: Request, res: Response) => {

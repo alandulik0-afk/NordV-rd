@@ -94,32 +94,39 @@ function WorkspaceApp() {
     }
     setIsLoadingSites(true);
     const merged = new Map<string, HostedSite>();
-    try {
-      const [ownCloudSites, serverRes] = await Promise.all([
-        listUserSites(currentUser.uid).catch(() => [] as HostedSite[]),
-        fetch('/api/sites')
-          .then((r) => (r.ok ? r.json() : { sites: [] }))
-          .catch(() => ({ sites: [] })),
-      ]);
 
-      ownCloudSites.forEach((s) => merged.set(s.slug, s));
-
-      const serverSites: HostedSite[] = Array.isArray(serverRes.sites) ? serverRes.sites : [];
-      serverSites.forEach((s) => {
-        // Show server-hosted sites owned by this user or legacy unowned sites
-        if ((!s.ownerId || s.ownerId === currentUser.uid) && !merged.has(s.slug)) {
-          merged.set(s.slug, s);
-        }
-      });
-
+    const commit = () => {
       setSites(
         Array.from(merged.values()).sort(
           (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
         )
       );
-    } finally {
-      setIsLoadingSites(false);
-    }
+    };
+
+    const serverTask = fetch('/api/sites')
+      .then((r) => (r.ok ? r.json() : { sites: [] }))
+      .then((data) => {
+        const serverSites: HostedSite[] = Array.isArray(data.sites) ? data.sites : [];
+        serverSites.forEach((s) => {
+          if ((!s.ownerId || s.ownerId === currentUser.uid) && !merged.has(s.slug)) {
+            merged.set(s.slug, s);
+          }
+        });
+        // Show local server sites immediately (3ms) without waiting for Firestore
+        commit();
+        setIsLoadingSites(false);
+      })
+      .catch(() => {});
+
+    const cloudTask = listUserSites(currentUser.uid)
+      .then((ownCloudSites) => {
+        ownCloudSites.forEach((s) => merged.set(s.slug, s));
+        commit();
+      })
+      .catch(() => {});
+
+    await Promise.allSettled([serverTask, cloudTask]);
+    setIsLoadingSites(false);
   }, []);
 
   const fetchVideos = useCallback(async () => {
@@ -178,6 +185,16 @@ function WorkspaceApp() {
       if (existingId) {
         const res = await fetch(`/api/monitors/${existingId}`, { method: 'DELETE' });
         if (!res.ok) throw new Error('Kunde inte stänga av 24/7.');
+        setEnabled247Slugs((prev) => {
+          const next = new Set(prev);
+          next.delete(site.slug);
+          return next;
+        });
+        setMonitorIdBySlug((prev) => {
+          const next = new Map(prev);
+          next.delete(site.slug);
+          return next;
+        });
         showToast(`24/7 stängdes av för "${site.title}".`);
       } else {
         const res = await fetch('/api/monitors', {
@@ -192,9 +209,13 @@ function WorkspaceApp() {
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Kunde inte aktivera 24/7.');
+        const newId = data.monitor?.id as string | undefined;
+        setEnabled247Slugs((prev) => new Set(prev).add(site.slug));
+        if (newId) {
+          setMonitorIdBySlug((prev) => new Map(prev).set(site.slug, newId));
+        }
         showToast(`24/7 aktiverades för "${site.title}".`);
       }
-      await fetchMonitors();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Kunde inte uppdatera 24/7.');
     } finally {
@@ -245,29 +266,34 @@ function WorkspaceApp() {
       return;
     }
     try {
-      let deletedSomething = false;
-      if (site.ownerId && site.ownerId === user.uid) {
-        await deleteCloudSite(site.slug).catch(() => {
-          // May only exist on Express server
-        });
-        deletedSomething = true;
-      }
-
-      const serverDelRes = await fetch(`/api/sites/${encodeURIComponent(site.slug)}`, {
-        method: 'DELETE',
-      }).catch(() => null);
-      if (serverDelRes && serverDelRes.ok) {
-        deletedSomething = true;
-      }
-
       const monitorId = monitorIdBySlug.get(site.slug);
+      const tasks: Promise<unknown>[] = [
+        fetch(`/api/sites/${encodeURIComponent(site.slug)}`, { method: 'DELETE' }),
+      ];
+      if (site.ownerId && site.ownerId === user.uid) {
+        tasks.push(deleteCloudSite(site.slug));
+      }
       if (monitorId) {
-        await fetch(`/api/monitors/${monitorId}`, { method: 'DELETE' }).catch(() => {});
-        await fetchMonitors();
+        tasks.push(fetch(`/api/monitors/${monitorId}`, { method: 'DELETE' }));
+      }
+      const results = await Promise.allSettled(tasks);
+      const serverRes = results[0].status === 'fulfilled' ? (results[0].value as Response) : null;
+      const cloudOk = site.ownerId && site.ownerId === user.uid && results[1]?.status === 'fulfilled';
+      if (!serverRes?.ok && !cloudOk) {
+        throw new Error('Kunde inte ta bort webbsidan.');
       }
 
-      if (!deletedSomething) {
-        throw new Error('Kunde inte ta bort webbsidan.');
+      if (monitorId) {
+        setEnabled247Slugs((prev) => {
+          const next = new Set(prev);
+          next.delete(site.slug);
+          return next;
+        });
+        setMonitorIdBySlug((prev) => {
+          const next = new Map(prev);
+          next.delete(site.slug);
+          return next;
+        });
       }
 
       setSites((prev) => prev.filter((s) => s.slug !== site.slug));
