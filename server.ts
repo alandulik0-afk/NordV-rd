@@ -45,9 +45,13 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+const getVideoApiKey = (): string =>
+  (process.env.VIDEO_API_KEY || process.env.GEMINI_API_KEY || '').trim();
+
 // Dedicated v1beta client for Omni Flash video generation (300s timeout)
+// Prefers VIDEO_API_KEY when provided, otherwise falls back to GEMINI_API_KEY
 const mediaBetaAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: getVideoApiKey(),
   apiVersion: 'v1beta',
   httpOptions: {
     timeout: 300_000,
@@ -369,10 +373,10 @@ function readVideos(): StoredVideo[] {
 function getGeminiErrorMessage(err: unknown): { status: number; message: string } {
   const e = err as { status?: number; message?: string };
   const msg = e?.message || 'Ett oväntat fel uppstod vid AI-anropet.';
-  if (!process.env.GEMINI_API_KEY) {
+  if (!process.env.GEMINI_API_KEY && !process.env.VIDEO_API_KEY) {
     return {
       status: 503,
-      message: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+      message: 'API-nyckel (GEMINI_API_KEY eller VIDEO_API_KEY) saknas på servern. Kontrollera Settings > Secrets eller din .env-fil.',
     };
   }
   if (e?.status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
@@ -1222,9 +1226,10 @@ async function startServer() {
         res.status(400).json({ error: 'Beskriv videon du vill skapa med minst några ord.' });
         return;
       }
-      if (!process.env.GEMINI_API_KEY) {
+      const videoApiKey = getVideoApiKey();
+      if (!videoApiKey) {
         res.status(503).json({
-          error: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+          error: 'VIDEO_API_KEY / GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets eller i Render Environment.',
         });
         return;
       }
@@ -1287,7 +1292,7 @@ async function startServer() {
             throw new Error(`Oväntad videohost: ${parsedUri.origin}`);
           }
           const upstream = await fetch(parsedUri, {
-            headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+            headers: { 'x-goog-api-key': videoApiKey },
           });
           if (!upstream.ok) {
             throw new Error(`Videonedladdning misslyckades: HTTP ${upstream.status}`);
@@ -1354,9 +1359,10 @@ async function startServer() {
       res.status(400).json({ error: 'Ogiltigt video-ID.' });
       return;
     }
-    if (!process.env.GEMINI_API_KEY) {
+    const videoApiKey = getVideoApiKey();
+    if (!videoApiKey) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+        error: 'VIDEO_API_KEY / GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets eller i Render Environment.',
       });
       return;
     }
@@ -1428,7 +1434,7 @@ async function startServer() {
           throw new Error(`Oväntad videohost: ${parsedUri.origin}`);
         }
         const upstream = await fetch(parsedUri, {
-          headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+          headers: { 'x-goog-api-key': videoApiKey },
         });
         if (!upstream.ok) {
           throw new Error(`Videonedladdning misslyckades: HTTP ${upstream.status}`);
