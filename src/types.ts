@@ -37,6 +37,7 @@ export interface HostedVideo {
   sizeBytes: number;
   createdAt: string;
   url: string;
+  interactionId?: string;
 }
 
 export type VideoStyleId = 'nordic' | 'editorial_dark' | 'architect' | 'cobalt_studio';

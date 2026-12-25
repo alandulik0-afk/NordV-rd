@@ -3,8 +3,10 @@ import {
   Check,
   Copy,
   Download,
+  FastForward,
   Film,
   ImagePlus,
+  Layers,
   Loader2,
   Pause,
   Play,
@@ -192,13 +194,21 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
 export function VideoStudioView({
   videos,
   onVideoSaved,
   onVideoDeleted,
   onEmbedInSite,
 }: VideoStudioViewProps) {
-  const [studioMode, setStudioMode] = useState<'omni' | 'motion'>('omni');
+  const [studioMode, setStudioMode] = useState<'omni' | 'motion'>('motion');
 
   // Shared status
   const [error, setError] = useState<string | null>(null);
@@ -209,16 +219,24 @@ export function VideoStudioView({
   const [omniTitle, setOmniTitle] = useState('');
   const [omniPrompt, setOmniPrompt] = useState('');
   const [omniRatio, setOmniRatio] = useState<'16:9' | '9:16'>('16:9');
-  const [omniDuration, setOmniDuration] = useState<'5s' | '8s' | '10s' | '12s' | '15s'>('8s');
+  const [omniDuration, setOmniDuration] = useState<'5s' | '8s' | '10s' | '12s' | '15s'>('15s');
   const [omniResolution, setOmniResolution] = useState<'360p' | '720p' | '1080p'>('720p');
   const [omniImage, setOmniImage] = useState<{ dataUrl: string; mimeType: string; name: string } | null>(null);
   const [isGeneratingOmni, setIsGeneratingOmni] = useState(false);
   const [latestOmniVideo, setLatestOmniVideo] = useState<HostedVideo | null>(null);
+  const [extendPrompt, setExtendPrompt] = useState('');
+  const [extendingVideoId, setExtendingVideoId] = useState<string | null>(null);
+
+  // Video Stitcher (merge 2+ clips into 1 min+ film client-side)
+  const [selectedMergeIds, setSelectedMergeIds] = useState<string[]>([]);
+  const [mergeTitle, setMergeTitle] = useState('');
+  const [isMerging, setIsMerging] = useState(false);
+  const [mergeProgress, setMergeProgress] = useState(0);
 
   // ── Mode 2: Fast Browser Motion Video Creator ──────────────────────────────
   const [storyboard, setStoryboard] = useState<VideoStoryboard>(INITIAL_STORYBOARD);
   const [prompt, setPrompt] = useState('');
-  const [targetDuration, setTargetDuration] = useState(14);
+  const [targetDuration, setTargetDuration] = useState(60);
   const [isGenerating, setIsGenerating] = useState(false);
   const [withAudio, setWithAudio] = useState(true);
 
@@ -299,6 +317,271 @@ export function VideoStudioView({
       setError(err instanceof Error ? err.message : 'Ett fel uppstod vid videogenerering.');
     } finally {
       setIsGeneratingOmni(false);
+    }
+  };
+
+  const handleExtendOmniVideo = async (video: HostedVideo) => {
+    const remaining = 30 - video.durationSec;
+    if (!video.interactionId || remaining < 3) {
+      setError('Den här videon kan inte förlängas mer med AI (max 30 sek per klipp). Sammanfoga flera klipp nedan för 1 min+.');
+      return;
+    }
+    const addSec = Math.min(10, remaining);
+    setError(null);
+    setNotice(null);
+    setExtendingVideoId(video.id);
+    try {
+      const res = await fetch('/api/ai/extend-video', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoId: video.id,
+          prompt: extendPrompt.trim() || undefined,
+          extendSeconds: addSec,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Kunde inte förlänga AI-videon.');
+      }
+      setLatestOmniVideo(data.video);
+      onVideoSaved(data.video);
+      setExtendPrompt('');
+      setNotice(`Videon förlängdes med +${addSec}s till ${data.video.durationSec}s och sparades!`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ett fel uppstod vid förlängning.');
+    } finally {
+      setExtendingVideoId(null);
+    }
+  };
+
+  const selectedMergeVideos = useMemo(
+    () =>
+      selectedMergeIds
+        .map((id) => videos.find((v) => v.id === id))
+        .filter((v): v is HostedVideo => Boolean(v)),
+    [selectedMergeIds, videos]
+  );
+
+  const totalMergeDuration = useMemo(
+    () => selectedMergeVideos.reduce((acc, v) => acc + v.durationSec, 0),
+    [selectedMergeVideos]
+  );
+
+  const toggleMergeSelection = (id: string) => {
+    setSelectedMergeIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleMergeVideos = async () => {
+    if (selectedMergeVideos.length < 2) {
+      setError('Välj minst två sparade videor för att sammanfoga dem.');
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      setError('Din webbläsare stöder inte videosammanfogning via MediaRecorder.');
+      return;
+    }
+
+    setError(null);
+    setNotice(null);
+    setIsMerging(true);
+    setMergeProgress(0);
+
+    const firstRatio = selectedMergeVideos[0].aspectRatio;
+    const width = firstRatio === '9:16' ? 720 : 1280;
+    const height = firstRatio === '9:16' ? 1280 : 720;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setIsMerging(false);
+      setError('Kunde inte starta videoyta för sammanfogning.');
+      return;
+    }
+
+    const canvasStream = canvas.captureStream(30);
+    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+
+    let audioCtx: AudioContext | null = null;
+    let audioDest: MediaStreamAudioDestinationNode | null = null;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtx = new AudioCtx();
+      await audioCtx.resume().catch(() => undefined);
+      audioDest = audioCtx.createMediaStreamDestination();
+      tracks.push(...audioDest.stream.getAudioTracks());
+    } catch {
+      audioCtx = null;
+      audioDest = null;
+    }
+
+    const combinedStream = new MediaStream(tracks);
+    const mimeCandidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+
+    const targetBps =
+      totalMergeDuration > 90 ? 1_500_000 : totalMergeDuration > 35 ? 2_200_000 : 3_200_000;
+    const recorder = new MediaRecorder(combinedStream, {
+      mimeType,
+      videoBitsPerSecond: targetBps,
+    });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    const donePromise = new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        const cleanMime = mimeType.includes('mp4') ? 'video/mp4' : 'video/webm';
+        resolve(new Blob(chunks, { type: cleanMime }));
+      };
+    });
+
+    try {
+      recorder.start(150);
+      let elapsedBefore = 0;
+
+      for (let i = 0; i < selectedMergeVideos.length; i++) {
+        const clip = selectedMergeVideos[i];
+        await new Promise<void>((resolve, reject) => {
+          const videoEl = document.createElement('video');
+          videoEl.crossOrigin = 'anonymous';
+          videoEl.src = clip.url;
+          videoEl.playsInline = true;
+          videoEl.preload = 'auto';
+          let rafId = 0;
+          let finished = false;
+          let audioNode: MediaElementAudioSourceNode | null = null;
+
+          const cleanup = () => {
+            if (rafId) cancelAnimationFrame(rafId);
+            videoEl.pause();
+            videoEl.removeAttribute('src');
+            videoEl.load();
+            if (audioNode) {
+              try {
+                audioNode.disconnect();
+              } catch {
+                // ignore
+              }
+            }
+          };
+
+          const drawLoop = () => {
+            if (finished) return;
+            ctx.fillStyle = '#020617';
+            ctx.fillRect(0, 0, width, height);
+            if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+              const scale = Math.min(width / videoEl.videoWidth, height / videoEl.videoHeight);
+              const dw = videoEl.videoWidth * scale;
+              const dh = videoEl.videoHeight * scale;
+              ctx.drawImage(videoEl, (width - dw) / 2, (height - dh) / 2, dw, dh);
+            }
+            const clipDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : clip.durationSec;
+            const totalDone = elapsedBefore + Math.min(videoEl.currentTime, clipDur);
+            setMergeProgress(
+              Math.min(99, Math.round((totalDone / Math.max(1, totalMergeDuration)) * 100))
+            );
+            rafId = requestAnimationFrame(drawLoop);
+          };
+
+          videoEl.onloadedmetadata = async () => {
+            try {
+              if (audioCtx && audioDest) {
+                audioNode = audioCtx.createMediaElementSource(videoEl);
+                audioNode.connect(audioDest);
+              }
+              await videoEl.play();
+              rafId = requestAnimationFrame(drawLoop);
+            } catch {
+              finished = true;
+              cleanup();
+              reject(new Error(`Kunde inte spela upp "${clip.title}" vid sammanfogning.`));
+            }
+          };
+
+          videoEl.onended = () => {
+            if (finished) return;
+            finished = true;
+            const actualDur =
+              Number.isFinite(videoEl.duration) && videoEl.duration > 0
+                ? videoEl.duration
+                : clip.durationSec;
+            elapsedBefore += actualDur;
+            cleanup();
+            resolve();
+          };
+
+          videoEl.onerror = () => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            reject(new Error(`Kunde inte läsa videoklippet "${clip.title}".`));
+          };
+        });
+      }
+
+      recorder.stop();
+      if (audioCtx) {
+        audioCtx.close().catch(() => undefined);
+      }
+      const blob = await donePromise;
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(new Error('Kunde inte läsa den sammanfogade videofilen.'));
+        reader.readAsDataURL(blob);
+      });
+
+      const finalTitle =
+        mergeTitle.trim() ||
+        `Långfilm (${selectedMergeVideos.length} klipp · ${formatDuration(totalMergeDuration)})`;
+
+      const res = await fetch('/api/videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: finalTitle.slice(0, 100),
+          prompt: `Sammanfogad av ${selectedMergeVideos.length} klipp`,
+          aspectRatio: firstRatio,
+          durationSec: Math.round(totalMergeDuration),
+          style: selectedMergeVideos[0].style || 'nordic',
+          mimeType: blob.type || 'video/webm',
+          dataBase64: base64,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Kunde inte spara den sammanfogade videon.');
+      }
+      onVideoSaved(data.video);
+      setLatestOmniVideo(data.video);
+      setSelectedMergeIds([]);
+      setMergeTitle('');
+      setMergeProgress(100);
+      setNotice(`Klar! Din film "${data.video.title}" (${formatDuration(data.video.durationSec)}) sparades i biblioteket.`);
+    } catch (err) {
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        // ignore
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => undefined);
+      }
+      setError(err instanceof Error ? err.message : 'Sammanfogningen misslyckades.');
+    } finally {
+      setIsMerging(false);
     }
   };
 
@@ -626,102 +909,143 @@ export function VideoStudioView({
       setRecordedBlob(null);
     }
 
-    const canvasStream = canvas.captureStream(30);
-    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
-
     let stopAudio: (() => void) | null = null;
-    if (withAudio) {
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const audioCtx = new AudioCtx();
-        audioCtxRef.current = audioCtx;
-        const dest = audioCtx.createMediaStreamDestination();
-        const masterGain = audioCtx.createGain();
-        masterGain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
-        masterGain.gain.exponentialRampToValueAtTime(0.08, audioCtx.currentTime + 1.2);
-        masterGain.gain.setValueAtTime(0.08, audioCtx.currentTime + Math.max(1.5, totalDuration - 1.2));
-        masterGain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + totalDuration);
-        masterGain.connect(dest);
+    let recorder: MediaRecorder | null = null;
+    try {
+      const canvasStream = canvas.captureStream(30);
+      const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
 
-        const freqs = [196, 246.94, 293.66, 392];
-        const oscs = freqs.map((f) => {
-          const osc = audioCtx.createOscillator();
-          osc.type = 'sine';
-          osc.frequency.value = f;
-          osc.connect(masterGain);
-          osc.start();
-          return osc;
-        });
+      if (withAudio) {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const audioCtx = new AudioCtx();
+          await audioCtx.resume().catch(() => undefined);
+          audioCtxRef.current = audioCtx;
+          const dest = audioCtx.createMediaStreamDestination();
+          const masterGain = audioCtx.createGain();
+          masterGain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+          masterGain.gain.exponentialRampToValueAtTime(0.08, audioCtx.currentTime + 1.2);
+          masterGain.gain.setValueAtTime(
+            0.08,
+            audioCtx.currentTime + Math.max(1.5, totalDuration - 1.2)
+          );
+          masterGain.gain.exponentialRampToValueAtTime(
+            0.0001,
+            audioCtx.currentTime + totalDuration
+          );
+          masterGain.connect(dest);
 
-        tracks.push(...dest.stream.getAudioTracks());
-        stopAudio = () => {
-          oscs.forEach((o) => {
-            try {
-              o.stop();
-            } catch {
-              // ignore
-            }
+          const freqs = [196, 246.94, 293.66, 392];
+          const oscs = freqs.map((f) => {
+            const osc = audioCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = f;
+            osc.connect(masterGain);
+            osc.start();
+            return osc;
           });
-          audioCtx.close().catch(() => undefined);
-          audioCtxRef.current = null;
-        };
-      } catch {
-        // Proceed silently
+
+          tracks.push(...dest.stream.getAudioTracks());
+          stopAudio = () => {
+            oscs.forEach((o) => {
+              try {
+                o.stop();
+              } catch {
+                // ignore
+              }
+            });
+            audioCtx.close().catch(() => undefined);
+            audioCtxRef.current = null;
+          };
+        } catch {
+          // Proceed silently without audio
+        }
       }
-    }
 
-    const combinedStream = new MediaStream(tracks);
-    const mimeCandidates = [
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
-      'video/mp4',
-    ];
-    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+      const combinedStream = new MediaStream(tracks);
+      const mimeCandidates = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        'video/mp4',
+      ];
+      const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const videoBps = totalDuration > 90 ? 1_500_000 : totalDuration > 30 ? 2_200_000 : 3_500_000;
 
-    const recorder = new MediaRecorder(combinedStream, {
-      mimeType,
-      videoBitsPerSecond: 4_000_000,
-    });
-    const chunks: Blob[] = [];
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-    const donePromise = new Promise<Blob>((resolve) => {
-      recorder.onstop = () => {
-        const cleanMime = mimeType.includes('mp4') ? 'video/mp4' : 'video/webm';
-        resolve(new Blob(chunks, { type: cleanMime }));
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(combinedStream, { mimeType, videoBitsPerSecond: videoBps })
+          : new MediaRecorder(combinedStream, { videoBitsPerSecond: videoBps });
+      } catch {
+        recorder = new MediaRecorder(combinedStream);
+      }
+
+      const chosenMime = recorder.mimeType || mimeType || 'video/webm';
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
-    });
-
-    recorder.start(100);
-    const startMs = performance.now();
-
-    await new Promise<void>((resolve) => {
-      const step = (now: number) => {
-        const t = (now - startMs) / 1000;
-        renderFrame(t);
-        setCurrentTime(Math.min(totalDuration, t));
-        setRecordProgress(Math.min(100, Math.round((t / totalDuration) * 100)));
-        if (t >= totalDuration) {
-          resolve();
+      const donePromise = new Promise<Blob>((resolve) => {
+        if (!recorder) {
+          resolve(new Blob([], { type: 'video/webm' }));
           return;
         }
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
-    });
+        recorder.onstop = () => {
+          const cleanMime = chosenMime.includes('mp4') ? 'video/mp4' : 'video/webm';
+          resolve(new Blob(chunks, { type: cleanMime }));
+        };
+      });
 
-    recorder.stop();
-    if (stopAudio) stopAudio();
-    const blob = await donePromise;
-    const url = URL.createObjectURL(blob);
-    setRecordedBlob({ blob, url, mime: blob.type || 'video/webm' });
-    setIsRecording(false);
-    setRecordProgress(100);
-    setNotice('Videon är färdig! Du kan nu ladda ner den eller spara den i NordVärd.');
+      recorder.start(100);
+      const startMs = performance.now();
+
+      await new Promise<void>((resolve) => {
+        const step = (now: number) => {
+          const t = (now - startMs) / 1000;
+          renderFrame(t);
+          setCurrentTime(Math.min(totalDuration, t));
+          setRecordProgress(Math.min(100, Math.round((t / totalDuration) * 100)));
+          if (t >= totalDuration) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+
+      recorder.stop();
+      if (stopAudio) {
+        stopAudio();
+        stopAudio = null;
+      }
+      const blob = await donePromise;
+      if (blob.size === 0) {
+        throw new Error('Ingen videodata spelades in. Testa att stänga av ljud eller ladda om sidan.');
+      }
+      const url = URL.createObjectURL(blob);
+      setRecordedBlob({ blob, url, mime: blob.type || 'video/webm' });
+      setRecordProgress(100);
+      setNotice('Videon är färdig! Du kan nu ladda ner den eller spara den i NordVärd.');
+    } catch (err) {
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (stopAudio) stopAudio();
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Kunde inte spela in videon i den här webbläsaren.'
+      );
+    } finally {
+      setIsRecording(false);
+    }
   };
 
   const handleSaveToServer = async () => {
@@ -820,13 +1144,25 @@ export function VideoStudioView({
 
       {(error || notice) && (
         <div
-          className={`px-4 py-3 text-sm rounded-lg border ${
+          className={`px-4 py-3 text-sm rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
             error
               ? 'bg-red-50 border-red-200 text-red-800'
               : 'bg-blue-50 border-blue-200 text-blue-900'
           }`}
         >
-          {error || notice}
+          <span>{error || notice}</span>
+          {error && studioMode === 'omni' && error.includes('Paid Tier') && (
+            <button
+              type="button"
+              onClick={() => {
+                setStudioMode('motion');
+                setError(null);
+              }}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              Byt till Rörelsevideo (Snabb)
+            </button>
+          )}
         </div>
       )}
 
@@ -942,7 +1278,7 @@ export function VideoStudioView({
             <button
               type="button"
               onClick={handleGenerateOmniVideo}
-              disabled={isGeneratingOmni}
+              disabled={isGeneratingOmni || Boolean(extendingVideoId)}
               className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60"
             >
               {isGeneratingOmni ? (
@@ -957,6 +1293,15 @@ export function VideoStudioView({
                 </>
               )}
             </button>
+
+            <p className="text-xs leading-relaxed text-slate-500">
+              Ett enskilt AI-klipp blir upp till <strong className="text-slate-700">15 sek</strong>{' '}
+              och kan förlängas till <strong className="text-slate-700">30 sek</strong>. För{' '}
+              <strong className="text-slate-700">1 min eller längre</strong>: välj flera klipp i
+              biblioteket nedan och klicka på <strong className="text-slate-700">Sammanfoga</strong>,
+              eller använd <strong className="text-slate-700">Rörelsevideo (Snabb)</strong> upp till
+              3 min.
+            </p>
           </div>
 
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -992,10 +1337,10 @@ export function VideoStudioView({
                   <div className="text-sm font-medium text-slate-900">
                     {latestOmniVideo.title}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={latestOmniVideo.url}
-                      download={`${latestOmniVideo.id}.mp4`}
+                      download={`${latestOmniVideo.id}.${latestOmniVideo.mimeType.includes('webm') ? 'webm' : 'mp4'}`}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -1010,6 +1355,46 @@ export function VideoStudioView({
                     </button>
                   </div>
                 </div>
+
+                {latestOmniVideo.interactionId && latestOmniVideo.durationSec < 28 && (
+                  <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs text-slate-600">
+                      <span className="font-medium text-slate-800">
+                        Förläng klippet (+{Math.min(10, 30 - latestOmniVideo.durationSec)} sek)
+                      </span>
+                      <span className="tabular-nums">
+                        Nu {formatDuration(latestOmniVideo.durationSec)} / max 30s
+                      </span>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={extendPrompt}
+                        onChange={(e) => setExtendPrompt(e.target.value)}
+                        placeholder="Valfritt: vad ska hända härnäst i scenen?"
+                        className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleExtendOmniVideo(latestOmniVideo)}
+                        disabled={extendingVideoId === latestOmniVideo.id || isGeneratingOmni}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {extendingVideoId === latestOmniVideo.id ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Förlänger...
+                          </>
+                        ) : (
+                          <>
+                            <FastForward className="w-3.5 h-3.5" />
+                            Förläng +{Math.min(10, 30 - latestOmniVideo.durationSec)}s
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="aspect-video rounded-lg bg-slate-50 border border-slate-200 flex flex-col items-center justify-center p-8 text-center">
@@ -1065,18 +1450,35 @@ export function VideoStudioView({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1 tabular-nums">
-                    Mållängd ({targetDuration} sek)
+                    Mållängd ({formatDuration(targetDuration)} · {targetDuration}s)
                   </label>
                   <input
                     type="range"
-                    min={8}
-                    max={28}
-                    step={2}
+                    min={15}
+                    max={180}
+                    step={5}
                     value={targetDuration}
                     onChange={(e) => setTargetDuration(Number(e.target.value))}
                     className="w-full accent-[#1D4ED8] mt-2"
                   />
                 </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {[60, 90, 120, 180].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setTargetDuration(sec)}
+                    className={`flex-1 py-1.5 text-xs font-medium rounded-md border cursor-pointer tabular-nums ${
+                      targetDuration === sec
+                        ? 'border-[#1D4ED8] bg-blue-50 text-[#1E3A8A]'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {formatDuration(sec)}
+                  </button>
+                ))}
               </div>
 
               <div>
@@ -1228,12 +1630,12 @@ export function VideoStudioView({
                       <input
                         type="number"
                         min={2}
-                        max={10}
+                        max={20}
                         step={0.5}
                         value={scene.durationSec}
                         onChange={(e) =>
                           handleUpdateScene(scene.id, {
-                            durationSec: Math.min(10, Math.max(2, Number(e.target.value) || 4)),
+                            durationSec: Math.min(20, Math.max(2, Number(e.target.value) || 6)),
                           })
                         }
                         className="px-2 py-1 text-xs tabular-nums bg-white border border-slate-200 rounded"
@@ -1381,14 +1783,74 @@ export function VideoStudioView({
 
       {/* Saved Videos Library */}
       <section className="space-y-5 pt-4 border-t border-slate-200">
-        <div>
-          <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-            Mina sparade videor
-          </h2>
-          <p className="mt-1 text-sm text-slate-600">
-            Sparade videor hostas direkt på en egen adress och kan infogas i valfri webbsida.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+              Mina sparade videor
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              Hostas direkt på en egen adress. Välj två eller flera klipp för att sammanfoga dem
+              till en långfilm på 1 min eller mer.
+            </p>
+          </div>
+          {videos.length >= 2 && selectedMergeIds.length === 0 && (
+            <span className="text-xs text-slate-500 whitespace-nowrap">
+              Markera klipp nedan för att bygga 1 min+ film
+            </span>
+          )}
         </div>
+
+        {selectedMergeVideos.length > 0 && (
+          <div className="bg-slate-900 text-white rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-2 text-sm font-semibold">
+                <Layers className="w-4 h-4 text-[#60A5FA]" />
+                {selectedMergeVideos.length} klipp valda ·{' '}
+                <span className="tabular-nums text-[#93C5FD]">
+                  {formatDuration(totalMergeDuration)} ({Math.round(totalMergeDuration)}s)
+                </span>
+              </div>
+              <p className="text-xs text-slate-300">
+                Ordning: {selectedMergeVideos.map((v, i) => `${i + 1}. ${v.title}`).join(' → ')}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={mergeTitle}
+                onChange={(e) => setMergeTitle(e.target.value)}
+                placeholder="Titel på långfilm (valfritt)"
+                className="px-3 py-1.5 text-xs bg-slate-800 border border-slate-700 rounded-md text-white placeholder:text-slate-400 focus:outline-none focus:border-[#60A5FA] min-w-[190px]"
+              />
+              <button
+                type="button"
+                disabled={isMerging}
+                onClick={() => setSelectedMergeIds([])}
+                className="px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Rensa
+              </button>
+              <button
+                type="button"
+                disabled={isMerging || selectedMergeVideos.length < 2}
+                onClick={handleMergeVideos}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium bg-[#1D4ED8] hover:bg-[#2563EB] text-white rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {isMerging ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Sammanfogar {mergeProgress}%
+                  </>
+                ) : (
+                  <>
+                    <Layers className="w-3.5 h-3.5" />
+                    Sammanfoga videor
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
 
         {videos.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-600">
@@ -1396,59 +1858,100 @@ export function VideoStudioView({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {videos.map((video) => (
-              <article
-                key={video.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
-              >
-                <video
-                  src={video.url}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  className="w-full aspect-video bg-slate-950 object-contain"
-                />
-                <div className="p-4 flex-1 flex flex-col">
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    {video.aspectRatio} · {video.durationSec}s · {formatBytes(video.sizeBytes)}
-                  </div>
-                  <h3 className="mt-1 font-display text-base font-semibold text-slate-900 truncate">
-                    {video.title}
-                  </h3>
-                  <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onEmbedInSite(video)}
-                      className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer whitespace-nowrap"
-                    >
-                      Infoga i webbsida
-                    </button>
-                    <div className="flex items-center gap-1">
+            {videos.map((video) => {
+              const mergeOrder = selectedMergeIds.indexOf(video.id);
+              const isSelected = mergeOrder !== -1;
+              const canExtend = Boolean(video.interactionId && video.durationSec < 28);
+              const extendAdd = Math.min(10, 30 - video.durationSec);
+
+              return (
+                <article
+                  key={video.id}
+                  className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
+                    isSelected ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]' : 'border-slate-200'
+                  }`}
+                >
+                  <video
+                    src={video.url}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="w-full aspect-video bg-slate-950 object-contain"
+                  />
+                  <div className="p-4 flex-1 flex flex-col">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs text-slate-500 tabular-nums">
+                        {video.aspectRatio} · {formatDuration(video.durationSec)} ·{' '}
+                        {formatBytes(video.sizeBytes)}
+                      </div>
                       <button
                         type="button"
-                        onClick={() => handleCopyEmbed(video)}
-                        title="Kopiera inbäddningskod"
-                        className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+                        onClick={() => toggleMergeSelection(video.id)}
+                        disabled={isMerging}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded border cursor-pointer whitespace-nowrap ${
+                          isSelected
+                            ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white'
+                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-400'
+                        }`}
                       >
-                        {copiedId === video.id ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-700" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onVideoDeleted(video.id)}
-                        title="Ta bort video"
-                        className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {isSelected ? `Vald #${mergeOrder + 1}` : 'Välj klipp'}
                       </button>
                     </div>
+                    <h3 className="mt-1.5 font-display text-base font-semibold text-slate-900 truncate">
+                      {video.title}
+                    </h3>
+                    <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onEmbedInSite(video)}
+                          className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer whitespace-nowrap"
+                        >
+                          Infoga
+                        </button>
+                        {canExtend && (
+                          <button
+                            type="button"
+                            onClick={() => handleExtendOmniVideo(video)}
+                            disabled={extendingVideoId === video.id || isGeneratingOmni}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#1D4ED8] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {extendingVideoId === video.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <FastForward className="w-3 h-3" />
+                            )}
+                            +{extendAdd}s
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyEmbed(video)}
+                          title="Kopiera inbäddningskod"
+                          className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+                        >
+                          {copiedId === video.id ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-700" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onVideoDeleted(video.id)}
+                          title="Ta bort video"
+                          className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </div>
         )}
       </section>

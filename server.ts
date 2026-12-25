@@ -71,7 +71,7 @@ const RESERVED_SLUGS = new Set([
 const ALLOWED_CATEGORIES = new Set(['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt']);
 const ALLOWED_STYLES = new Set(['nordic', 'editorial_dark', 'architect', 'cobalt_studio']);
 const MAX_HTML_BYTES = 1_500_000;
-const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 
 interface StoredSite {
   slug: string;
@@ -103,6 +103,7 @@ interface StoredVideo {
   sizeBytes: number;
   createdAt: string;
   url: string;
+  interactionId?: string;
 }
 
 function normalizeSlug(input: unknown): string {
@@ -381,6 +382,13 @@ function getGeminiErrorMessage(err: unknown): { status: number; message: string 
     };
   }
   if (e?.status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+    if (/limit:\s*0|free tier|free_tier|upgrade your tier/i.test(msg)) {
+      return {
+        status: 429,
+        message:
+          'AI-film (Omni Flash) kräver en betald Gemini API-nyckel (Paid Tier) och ingår inte i gratiskvoten. Använd fliken "Rörelsevideo (Snabb)" för att skapa videor gratis direkt — eller uppgradera din API-nyckel.',
+      };
+    }
     return {
       status: 429,
       message: 'Tillfällig kvotgräns nådd för AI-tjänsten. Vänta en stund och försök igen.',
@@ -411,7 +419,7 @@ async function startServer() {
   app.use(cookieParser());
 
   // Raw body handler strictly for binary video uploads
-  app.use('/api/videos', express.json({ limit: '35mb' }));
+  app.use('/api/videos', express.json({ limit: '72mb' }));
   app.use(express.json({ limit: '4mb' }));
 
   // ── GitHub OAuth 2.0 (Popup Flow for Iframe Preview) ──────────────────────
@@ -881,7 +889,7 @@ async function startServer() {
       return;
     }
     if (videoBuffer.length === 0 || videoBuffer.length > MAX_VIDEO_BYTES) {
-      res.status(413).json({ error: 'Videon måste vara mellan 1 byte och 25 MB.' });
+      res.status(413).json({ error: 'Videon måste vara mellan 1 byte och 50 MB.' });
       return;
     }
 
@@ -900,7 +908,7 @@ async function startServer() {
       title: title.trim().slice(0, 100),
       prompt: typeof prompt === 'string' ? prompt.trim().slice(0, 500) : '',
       aspectRatio: aspectRatio === '9:16' ? '9:16' : '16:9',
-      durationSec: Math.min(60, Math.max(2, Number(durationSec) || 12)),
+      durationSec: Math.min(600, Math.max(2, Number(durationSec) || 12)),
       style: typeof style === 'string' && ALLOWED_STYLES.has(style) ? style : 'nordic',
       mimeType: cleanMime,
       fileName,
@@ -1081,8 +1089,8 @@ async function startServer() {
 
     const safeStyle = typeof style === 'string' && ALLOWED_STYLES.has(style) ? style : 'nordic';
     const safeRatio = aspectRatio === '9:16' ? '9:16' : '16:9';
-    const totalSec = Math.min(30, Math.max(8, Number(targetDuration) || 16));
-    const sceneCount = totalSec <= 10 ? 3 : totalSec <= 18 ? 4 : 5;
+    const totalSec = Math.min(180, Math.max(8, Number(targetDuration) || 60));
+    const sceneCount = Math.min(18, Math.max(3, Math.round(totalSec / 8)));
 
     try {
       const interaction = await ai.interactions.create({
@@ -1174,12 +1182,12 @@ async function startServer() {
         },
       };
 
-      const scenes = (parsed.scenes || []).slice(0, 6).map((s, idx) => ({
+      const scenes = (parsed.scenes || []).slice(0, 18).map((s, idx) => ({
         id: `scene-${idx + 1}-${crypto.randomBytes(2).toString('hex')}`,
         kicker: (s.kicker || `Scen ${idx + 1}`).slice(0, 32),
         headline: (s.headline || 'Ny scen').slice(0, 80),
         subtitle: (s.subtitle || '').slice(0, 160),
-        durationSec: Math.min(10, Math.max(2.5, Math.round((Number(s.durationSec) || 4) * 2) / 2)),
+        durationSec: Math.min(20, Math.max(2.5, Math.round((Number(s.durationSec) || 6) * 2) / 2)),
         motion: ['zoom-in', 'zoom-out', 'pan-left', 'pan-right', 'drift'].includes(s.motion)
           ? s.motion
           : 'zoom-in',
@@ -1253,7 +1261,7 @@ async function startServer() {
             model: 'gemini-omni-1.2-flash',
             input: interactionInput,
             background: false,
-            store: false,
+            store: true,
             stream: false,
             response_format: {
               type: 'video',
@@ -1309,7 +1317,7 @@ async function startServer() {
 
         fs.writeFileSync(targetPath, videoBuffer);
 
-        const numericDuration = parseInt(safeDuration, 10) || 8;
+        const numericDuration = parseInt(safeDuration, 10) || 15;
         const record: StoredVideo = {
           id,
           title:
@@ -1325,6 +1333,7 @@ async function startServer() {
           sizeBytes: videoBuffer.length,
           createdAt: new Date().toISOString(),
           url: `/v/${id}`,
+          interactionId: interaction.id,
         };
 
         const videos = readVideos();
@@ -1337,6 +1346,144 @@ async function startServer() {
       }
     }
   );
+
+  // ── Real AI Video Extension (gemini-omni-1.2-flash, up to 30s total) ──────
+  app.post('/api/ai/extend-video', async (req: Request, res: Response) => {
+    const { videoId, prompt, extendSeconds } = req.body ?? {};
+    if (typeof videoId !== 'string' || !/^vid-[a-f0-9]{12}$/.test(videoId)) {
+      res.status(400).json({ error: 'Ogiltigt video-ID.' });
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY saknas på servern. Kontrollera nyckeln under Settings > Secrets.',
+      });
+      return;
+    }
+
+    const videos = readVideos();
+    const source = videos.find((v) => v.id === videoId);
+    if (!source) {
+      res.status(404).json({ error: 'Videon hittades inte.' });
+      return;
+    }
+    if (!source.interactionId) {
+      res.status(400).json({
+        error:
+          'Den här videon kan inte förlängas direkt. Använd sammanfogning i biblioteket eller skapa ett nytt AI-klipp.',
+      });
+      return;
+    }
+    if (source.durationSec >= 30) {
+      res.status(400).json({
+        error:
+          'Maxlängden för ett sammanhängande AI-klipp (30 sek) är nådd. Skapa ett nytt klipp och sammanfoga dem i biblioteket för 1 min+.',
+      });
+      return;
+    }
+
+    const maxAdd = Math.min(10, 30 - source.durationSec);
+    if (maxAdd < 3) {
+      res.status(400).json({
+        error: 'Videon har för lite kvar till 30-sekundersgränsen för en ny förlängning.',
+      });
+      return;
+    }
+    const requested = Number(extendSeconds);
+    const safeExtend = Number.isFinite(requested)
+      ? Math.max(3, Math.min(maxAdd, Math.round(requested)))
+      : maxAdd;
+    const extendPrompt =
+      typeof prompt === 'string' && prompt.trim().length > 0
+        ? prompt.trim().slice(0, 1000)
+        : 'Fortsätt scenen sömlöst i samma stil, ljus, kamera och tempo.';
+
+    try {
+      const interaction = await mediaBetaAi.interactions.create(
+        {
+          model: 'gemini-omni-1.2-flash',
+          previous_interaction_id: source.interactionId,
+          input: extendPrompt,
+          background: false,
+          store: true,
+          stream: false,
+          response_format: {
+            type: 'video',
+            duration: `${safeExtend}s`,
+          },
+        },
+        { timeout: 300_000 }
+      );
+
+      const videoPart = interaction.output_video;
+      let videoBuffer: Buffer;
+      if (videoPart?.data) {
+        videoBuffer = Buffer.from(videoPart.data, 'base64');
+      } else if (videoPart?.uri) {
+        const parsedUri = new URL(videoPart.uri);
+        if (
+          parsedUri.protocol !== 'https:' ||
+          parsedUri.hostname !== 'generativelanguage.googleapis.com'
+        ) {
+          throw new Error(`Oväntad videohost: ${parsedUri.origin}`);
+        }
+        const upstream = await fetch(parsedUri, {
+          headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+        });
+        if (!upstream.ok) {
+          throw new Error(`Videonedladdning misslyckades: HTTP ${upstream.status}`);
+        }
+        videoBuffer = Buffer.from(await upstream.arrayBuffer());
+      } else {
+        throw new Error(
+          `Ingen videofil returnerades (status: ${interaction.status ?? 'okänd'}).`
+        );
+      }
+
+      if (videoBuffer.length === 0 || videoBuffer.length > MAX_VIDEO_BYTES * 2) {
+        res.status(502).json({ error: 'Den förlängda videofilen var tom eller för stor.' });
+        return;
+      }
+
+      const id = `vid-${crypto.randomBytes(6).toString('hex')}`;
+      const mimeType =
+        videoPart?.mime_type && videoPart.mime_type.includes('webm') ? 'video/webm' : 'video/mp4';
+      const ext = mimeType === 'video/webm' ? '.webm' : '.mp4';
+      const fileName = safeBaseName(id, ext);
+      const targetPath = path.resolve(VIDEOS_DIR, fileName);
+      if (!isSafeResolvedPath(VIDEOS_DIR, targetPath)) {
+        res.status(400).json({ error: 'Ogiltig filsökväg.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, videoBuffer);
+
+      const newDuration = Math.min(30, source.durationSec + safeExtend);
+      const baseTitle = source.title.replace(/\s*\(förlängd.*\)$/i, '');
+      const record: StoredVideo = {
+        id,
+        title: `${baseTitle} (förlängd ${newDuration}s)`.slice(0, 100),
+        prompt: `${source.prompt}\n[Förlängning]: ${extendPrompt}`.slice(0, 500),
+        aspectRatio: source.aspectRatio,
+        durationSec: newDuration,
+        style: source.style || 'nordic',
+        mimeType,
+        fileName,
+        sizeBytes: videoBuffer.length,
+        createdAt: new Date().toISOString(),
+        url: `/v/${id}`,
+        interactionId: interaction.id,
+      };
+
+      const freshVideos = readVideos();
+      freshVideos.unshift(record);
+      atomicWriteJson(VIDEOS_FILE, freshVideos);
+      res.status(201).json({ video: record });
+    } catch (err) {
+      const { status, message } = getGeminiErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
 
   // ── Public GitHub Repository Importer ─────────────────────────────────────
   function parseGithubTarget(rawRepo: unknown): {
