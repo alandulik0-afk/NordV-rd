@@ -414,15 +414,18 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
 
       let check: MonitorCheck;
       if (initial.siteSlug) {
-        const start = Date.now();
-        const exists = hasLocalSite(initial.siteSlug);
-        check = {
-          timestamp: new Date().toISOString(),
-          ok: exists,
-          statusCode: exists ? 200 : 404,
-          latencyMs: Math.max(1, Date.now() - start),
-          error: exists ? undefined : `Sidan /s/${initial.siteSlug} hittades inte på servern.`,
-        };
+        if (hasLocalSite(initial.siteSlug)) {
+          const start = Date.now();
+          check = {
+            timestamp: new Date().toISOString(),
+            ok: true,
+            statusCode: 200,
+            latencyMs: Math.max(1, Date.now() - start),
+          };
+        } else {
+          const targetUrl = `${deps.getAppOrigin()}/s/${initial.siteSlug}`;
+          check = await probeExternalUrl(targetUrl);
+        }
       } else {
         check = await probeExternalUrl(initial.url);
       }
@@ -493,6 +496,7 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         appOrigin: deps.getAppOrigin(),
         nodeVersion: process.version,
+        aiConfigured: Boolean(process.env.GEMINI_API_KEY),
         timestamp: new Date().toISOString(),
       },
     });
@@ -517,8 +521,8 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
 
     if (typeof siteSlug === 'string' && siteSlug.trim()) {
       const normalized = normalizeSlug(siteSlug);
-      if (!VALID_SLUG_RE.test(normalized) || !hasLocalSite(normalized)) {
-        res.status(404).json({ error: 'Den valda NordVärd-sidan hittades inte på servern.' });
+      if (!VALID_SLUG_RE.test(normalized)) {
+        res.status(400).json({ error: 'Ogiltig sidaddress för 24/7-övervakning.' });
         return;
       }
       cleanSiteSlug = normalized;

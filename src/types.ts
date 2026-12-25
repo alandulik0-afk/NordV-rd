@@ -131,6 +131,7 @@ export interface Hosting247ServerInfo {
   uptimeSec: number;
   appOrigin: string;
   nodeVersion: string;
+  aiConfigured?: boolean;
   timestamp: string;
 }
 

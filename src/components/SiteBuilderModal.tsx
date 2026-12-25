@@ -160,10 +160,29 @@ export function SiteBuilderModal({
   // Preview & save states
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [selectedVideoId, setSelectedVideoId] = useState(initialVideoEmbed?.id || '');
+  const [enable247, setEnable247] = useState(false);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/hosting247')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && typeof data?.server?.aiConfigured === 'boolean') {
+          setAiConfigured(data.server.aiConfigured);
+        }
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleTitleChange = (value: string) => {
     setTitle(value);
@@ -406,12 +425,27 @@ export function SiteBuilderModal({
             category,
             html,
             thumbnailUrl,
+            ...(user ? { ownerId: user.uid } : {}),
             ...connectionPatch,
           }),
         });
         const data = await res.json();
         if (!res.ok || !data.site) {
           throw new Error(data.error || 'Kunde inte hosta sidan på servern.');
+        }
+        if (enable247) {
+          await fetch('/api/monitors', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: cleanTitle,
+              siteSlug: cleanSlug,
+              intervalMinutes: 5,
+              keepAlive: true,
+            }),
+          }).catch(() => {
+            // Non-fatal if monitor creation fails
+          });
         }
         onSaved(data.site as HostedSite);
         return;
@@ -855,6 +889,15 @@ export function SiteBuilderModal({
                   )}
                 </button>
 
+                {aiConfigured === false && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 leading-relaxed">
+                    <strong>AI kräver .env:</strong> Fyll i{' '}
+                    <span className="font-mono">GEMINI_API_KEY</span> i serverns miljövariabler
+                    (Settings → Secrets eller Render → Environment) om du vill använda AI. Alla
+                    övriga funktioner (länk, GitHub, HTML, 24/7, Tunnel & VPN) fungerar utan AI.
+                  </div>
+                )}
+
                 <div className="pt-4 border-t border-slate-200">
                   <div className="text-xs text-slate-500 mb-2.5">
                     Har du redan en färdig HTML-fil?
@@ -893,6 +936,17 @@ export function SiteBuilderModal({
                       Ändra
                     </button>
                   </div>
+                )}
+                {(!user || !isEditing) && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={enable247}
+                      onChange={(e) => setEnable247(e.target.checked)}
+                      className="accent-[#1D4ED8]"
+                    />
+                    Aktivera 24/7-övervakning (keep-alive) när sidan hostas direkt på servern
+                  </label>
                 )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>

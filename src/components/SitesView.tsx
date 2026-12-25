@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowUpRight,
   Check,
   Copy,
   Eye,
   Globe,
   Loader2,
+  Lock,
   LogIn,
   LogOut,
   Pencil,
@@ -22,6 +24,9 @@ interface SitesViewProps {
   isLoading: boolean;
   user: User | null;
   syncingSlug?: string | null;
+  enabled247Slugs?: Set<string>;
+  toggling247Slug?: string | null;
+  onToggle247?: (site: HostedSite) => Promise<void>;
   onSignIn: () => Promise<User | null>;
   onSignOut: () => Promise<void>;
   onCreateSite: () => void;
@@ -29,7 +34,7 @@ interface SitesViewProps {
   onConnectDomain: (site: HostedSite) => void;
   onSyncSite: (site: HostedSite) => Promise<void>;
   onPreviewSite: (site: HostedSite) => void;
-  onDeleteSite: (slug: string) => Promise<void>;
+  onDeleteSite: (site: HostedSite) => Promise<void>;
 }
 
 const CATEGORIES: Array<'Alla' | SiteCategory> = [
@@ -46,6 +51,9 @@ export function SitesView({
   isLoading,
   user,
   syncingSlug,
+  enabled247Slugs,
+  toggling247Slug,
+  onToggle247,
   onSignIn,
   onSignOut,
   onCreateSite,
@@ -101,15 +109,59 @@ export function SitesView({
     }
   };
 
-  const handleConfirmDelete = async (slug: string) => {
-    setDeletingSlug(slug);
+  const handleConfirmDelete = async (site: HostedSite) => {
+    setDeletingSlug(site.slug);
     try {
-      await onDeleteSite(slug);
+      await onDeleteSite(site);
     } finally {
       setDeletingSlug(null);
       setConfirmDeleteSlug(null);
     }
   };
+
+  if (!user) {
+    return (
+      <div className="max-w-[1200px] mx-auto px-6 py-16 pb-24">
+        <div className="max-w-lg mx-auto bg-white border border-slate-200 rounded-xl p-10 text-center space-y-5">
+          <div className="w-11 h-11 rounded-full bg-blue-50 border border-blue-100 flex items-center justify-center mx-auto">
+            <Lock className="w-5 h-5 text-[#1D4ED8]" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+              Logga in för att se dina webbsidor
+            </h1>
+            <p className="text-sm leading-relaxed text-slate-600">
+              Dina hostade webbsidor är skyddade. Logga in med Google för att se, redigera, slå på
+              24/7 eller ta bort dina webbplatser.
+            </p>
+          </div>
+          {authError && (
+            <div
+              role="alert"
+              className="px-4 py-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg text-left"
+            >
+              {authError}
+            </div>
+          )}
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={handleSignInClick}
+              disabled={signingIn}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 w-full sm:w-auto"
+            >
+              {signingIn ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <LogIn className="w-4 h-4" />
+              )}
+              Logga in med Google
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-[1200px] mx-auto px-6 py-10 pb-24">
@@ -257,9 +309,10 @@ export function SitesView({
                 {filtered.map((site) => {
                   const isCopied = copiedSlug === site.slug;
                   const isConfirming = confirmDeleteSlug === site.slug;
-                  const isCloud = Boolean(site.ownerId);
-                  const canModify = Boolean(user && site.ownerId && site.ownerId === user.uid);
-                  const canSync = canModify && Boolean(site.githubRepo || site.sourceUrl);
+                  const isCloud = Boolean(site.ownerId && !site.sourceType?.startsWith('server'));
+                  const canModify = Boolean(user && (!site.ownerId || site.ownerId === user.uid));
+                  const canEditCloud = Boolean(user && site.ownerId && site.ownerId === user.uid);
+                  const canSync = canEditCloud && Boolean(site.githubRepo || site.sourceUrl);
                   return (
                     <tr key={site.slug} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-4 px-5">
@@ -318,6 +371,26 @@ export function SitesView({
                           >
                             <Eye className="w-4 h-4" />
                           </button>
+                          {onToggle247 && (
+                            <button
+                              type="button"
+                              disabled={toggling247Slug === site.slug}
+                              onClick={() => void onToggle247(site)}
+                              title={
+                                enabled247Slugs?.has(site.slug)
+                                  ? '24/7 På — klicka för att stänga av'
+                                  : 'Hosta 24/7 med automatisk övervakning och keep-alive'
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                                enabled247Slugs?.has(site.slug)
+                                  ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white hover:bg-[#1E40AF]'
+                                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:text-[#1D4ED8] hover:border-[#1D4ED8]/40'
+                              }`}
+                            >
+                              <Activity className="w-3.5 h-3.5" />
+                              {enabled247Slugs?.has(site.slug) ? '24/7 På' : 'Hosta 24/7'}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleCopyUrl(site.slug)}
@@ -345,7 +418,7 @@ export function SitesView({
                               )}
                             </button>
                           )}
-                          {canModify && (
+                          {canEditCloud && (
                             <button
                               type="button"
                               onClick={() => onConnectDomain(site)}
@@ -355,7 +428,7 @@ export function SitesView({
                               <Globe className="w-4 h-4" />
                             </button>
                           )}
-                          {canModify && (
+                          {canEditCloud && (
                             <button
                               type="button"
                               onClick={() => onEditSite(site)}
@@ -371,7 +444,7 @@ export function SitesView({
                                 <button
                                   type="button"
                                   disabled={deletingSlug === site.slug}
-                                  onClick={() => handleConfirmDelete(site.slug)}
+                                  onClick={() => handleConfirmDelete(site)}
                                   className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer disabled:opacity-50"
                                 >
                                   Ta bort
@@ -388,7 +461,7 @@ export function SitesView({
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteSlug(site.slug)}
-                                title="Ta bort"
+                                title="Ta bort webbplats"
                                 className="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
                               >
                                 <Trash2 className="w-4 h-4" />

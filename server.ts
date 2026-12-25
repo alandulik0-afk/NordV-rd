@@ -88,6 +88,7 @@ interface StoredSite {
   githubRepo?: string;
   githubBranch?: string;
   githubPath?: string;
+  ownerId?: string;
 }
 
 interface StoredVideo {
@@ -690,6 +691,7 @@ async function startServer() {
       githubRepo,
       githubBranch,
       githubPath,
+      ownerId,
     } = req.body ?? {};
     const slug = normalizeSlug(rawSlug || title);
     if (!slug || !VALID_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) {
@@ -748,6 +750,10 @@ async function startServer() {
           : undefined,
       githubPath:
         typeof githubPath === 'string' && githubPath.trim() ? githubPath.trim().slice(0, 240) : undefined,
+      ownerId:
+        typeof ownerId === 'string' && /^[a-zA-Z0-9_-]{4,128}$/.test(ownerId.trim())
+          ? ownerId.trim()
+          : undefined,
     };
 
     sites.unshift(newSite);

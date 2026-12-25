@@ -35,6 +35,8 @@ interface TunnelHostingViewProps {
   sites: HostedSite[];
   initialSubTab?: HostingSubTab;
   onNotify: (message: string) => void;
+  isSignedIn: boolean;
+  onSignIn: () => Promise<unknown>;
 }
 
 interface VpnCheckResult {
@@ -100,6 +102,8 @@ export function TunnelHostingView({
   sites,
   initialSubTab = 'always-on',
   onNotify,
+  isSignedIn,
+  onSignIn,
 }: TunnelHostingViewProps) {
   const [subTab, setSubTab] = useState<HostingSubTab>(initialSubTab);
 
@@ -203,11 +207,69 @@ export function TunnelHostingView({
   const activeTunnelsCount = tunnels.filter((t) => t.enabled).length;
   const totalTunnelRequests = tunnels.reduce((sum, t) => sum + (t.requestCount || 0), 0);
 
-  // Server-hosted NordVärd sites available for direct internal monitoring
-  const serverHostedSites = useMemo(
-    () => sites.filter((s) => !s.ownerId),
-    [sites]
+  // All user websites available for direct 24/7 activation
+  const serverHostedSites = useMemo(() => sites, [sites]);
+
+  const monitorBySiteSlug = useMemo(() => {
+    const map = new Map<string, MonitorTarget>();
+    for (const m of monitors) {
+      if (m.siteSlug) map.set(m.siteSlug, m);
+    }
+    return map;
+  }, [monitors]);
+
+  const externalMonitors = useMemo(
+    () => monitors.filter((m) => !m.siteSlug),
+    [monitors]
   );
+
+  const [togglingSiteSlug, setTogglingSiteSlug] = useState<string | null>(null);
+
+  const handleToggleSite247 = async (site: HostedSite) => {
+    const existing = monitorBySiteSlug.get(site.slug);
+    setTogglingSiteSlug(site.slug);
+    try {
+      if (existing) {
+        const res = await fetch(`/api/monitors/${existing.id}`, { method: 'DELETE' });
+        if (res.ok) {
+          setMonitors((prev) => prev.filter((m) => m.id !== existing.id));
+          onNotify(`24/7 stängdes av för "${site.title}".`);
+        }
+      } else {
+        const res = await fetch('/api/monitors', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: site.title,
+            siteSlug: site.slug,
+            intervalMinutes: 5,
+            keepAlive: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Kunde inte aktivera 24/7.');
+        setMonitors((prev) => [data.monitor, ...prev]);
+        onNotify(`24/7 aktiverades för "${site.title}".`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kunde inte ändra 24/7-läge.');
+    } finally {
+      setTogglingSiteSlug(null);
+    }
+  };
+
+  const handleUpdateMonitorInterval = async (monitor: MonitorTarget, intervalMinutes: number) => {
+    const res = await fetch(`/api/monitors/${monitor.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ intervalMinutes }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setMonitors((prev) => prev.map((m) => (m.id === monitor.id ? data.monitor : m)));
+      onNotify(`Intervall uppdaterat till var ${intervalMinutes}:e minut.`);
+    }
+  };
 
   // ── Monitor actions ───────────────────────────────────────────────────────
   const handleCreateMonitor = async (e: React.FormEvent) => {
@@ -466,6 +528,13 @@ jobs:
       - run: curl -fsS "${healthUrl}"`;
   }, [appOrigin]);
 
+  const envTemplate = `# Fyll bara i GEMINI_API_KEY om du vill använda AI-funktioner
+# (Webbhotell, 24/7, Tunnelhotell & Website VPN fungerar utan AI)
+GEMINI_API_KEY=""
+APP_URL="${appOrigin}"
+GITHUB_CLIENT_ID=""
+GITHUB_CLIENT_SECRET=""`;
+
   const sanitizedPort = /^\d{2,5}$/.test(localPort.trim()) ? localPort.trim() : '3000';
 
   return (
@@ -558,22 +627,24 @@ jobs:
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-xl font-semibold text-slate-900">
-                Automatisk övervakning & keep-alive
+                Välj 24/7 för dina webbsidor
               </h2>
               <p className="mt-1 text-sm text-slate-600">
-                Servern pingar dina valda adresser dygnet runt och loggar svarstid och tillgänglighet.
+                Slå på eller av 24/7-övervakning och keep-alive direkt på dina befintliga sidor —
+                du behöver inte skapa någon separat 24/7-sida.
               </p>
             </div>
             <button
               type="button"
               onClick={() => {
                 setMonitorError(null);
+                setMonitorMode('url');
                 setShowAddMonitor((v) => !v);
               }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              Lägg till 24/7-sida
+              Övervaka extern adress
             </button>
           </div>
 
@@ -582,27 +653,6 @@ jobs:
               onSubmit={handleCreateMonitor}
               className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
             >
-              <div className="flex items-center gap-5 border-b border-slate-200 pb-3">
-                <button
-                  type="button"
-                  onClick={() => setMonitorMode('url')}
-                  className={`text-sm font-medium cursor-pointer ${
-                    monitorMode === 'url' ? 'text-[#1D4ED8]' : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Extern webbadress (https://)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMonitorMode('site')}
-                  className={`text-sm font-medium cursor-pointer ${
-                    monitorMode === 'site' ? 'text-[#1D4ED8]' : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Min NordVärd-sida (/s/...)
-                </button>
-              </div>
-
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-1.5">
@@ -616,43 +666,19 @@ jobs:
                     className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
                   />
                 </div>
-
-                {monitorMode === 'url' ? (
-                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                      Publik webbadress
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={monitorUrl}
-                      onChange={(e) => setMonitorUrl(e.target.value)}
-                      placeholder="https://nordv-rd.onrender.com/api/health"
-                      className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                      Välj serverhostad sida
-                    </label>
-                    <select
-                      value={monitorSiteSlug || serverHostedSites[0]?.slug || ''}
-                      onChange={(e) => setMonitorSiteSlug(e.target.value)}
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
-                    >
-                      {serverHostedSites.length === 0 ? (
-                        <option value="">Inga serverhostade sidor hittades</option>
-                      ) : (
-                        serverHostedSites.map((s) => (
-                          <option key={s.slug} value={s.slug}>
-                            {s.title} (/s/{s.slug})
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
-                )}
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1.5">
+                    Publik webbadress
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={monitorUrl}
+                    onChange={(e) => setMonitorUrl(e.target.value)}
+                    placeholder="https://nordv-rd.onrender.com/api/health"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-6">
@@ -697,7 +723,7 @@ jobs:
                 </button>
                 <button
                   type="submit"
-                  disabled={monitorSubmitting || (monitorMode === 'site' && serverHostedSites.length === 0)}
+                  disabled={monitorSubmitting}
                   className="px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md cursor-pointer"
                 >
                   {monitorSubmitting ? 'Kontrollerar...' : 'Starta övervakning'}
@@ -706,23 +732,129 @@ jobs:
             </form>
           )}
 
+          {/* Direct 24/7 selector for existing NordVärd sites */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-4">
+              <span className="text-sm font-semibold text-slate-900">
+                Dina hostade NordVärd-sidor
+              </span>
+              <span className="text-xs text-slate-500">
+                Välj vilka som ska köras med 24/7-kontroll
+              </span>
+            </div>
+            {!isSignedIn ? (
+              <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <p className="text-sm text-slate-600">
+                  Logga in med Google för att se dina webbsidor och välja vilka som ska köras med
+                  24/7-övervakning.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void onSignIn().catch(() => {})}
+                  className="px-4 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Logga in med Google
+                </button>
+              </div>
+            ) : serverHostedSites.length === 0 ? (
+              <div className="p-6 text-sm text-slate-500">
+                Inga serverhostade sidor hittades ännu. Publicera en sida via ”Skapa sida” så dyker
+                den upp här så att du kan slå på 24/7.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {serverHostedSites.map((site) => {
+                  const mon = monitorBySiteSlug.get(site.slug);
+                  const isOn = Boolean(mon);
+                  const isBusy = togglingSiteSlug === site.slug;
+                  return (
+                    <div
+                      key={site.slug}
+                      className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isOn && mon?.lastStatus === 'up'
+                                ? 'bg-emerald-600'
+                                : isOn
+                                  ? 'bg-amber-500'
+                                  : 'bg-slate-300'
+                            }`}
+                          />
+                          <span className="font-medium text-sm text-slate-900 truncate">
+                            {site.title}
+                          </span>
+                          <a
+                            href={`/s/${site.slug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono text-xs text-slate-500 hover:text-[#1D4ED8] truncate"
+                          >
+                            /s/{site.slug}
+                          </a>
+                        </div>
+                        {mon && (
+                          <div className="mt-1 text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4">
+                            <span className="tabular-nums">
+                              Drifttid {mon.uptimePercent.toFixed(1)}%
+                            </span>
+                            {mon.lastLatencyMs ? (
+                              <span className="tabular-nums">{mon.lastLatencyMs} ms</span>
+                            ) : null}
+                            <span>Senast: {formatRelativeTime(mon.lastCheckedAt)}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0 pl-4 sm:pl-0">
+                        {mon && (
+                          <select
+                            aria-label={`Intervall för ${site.title}`}
+                            value={mon.intervalMinutes}
+                            onChange={(e) =>
+                              void handleUpdateMonitorInterval(mon, Number(e.target.value))
+                            }
+                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                          >
+                            <option value={1}>Var 1 min</option>
+                            <option value={5}>Var 5 min</option>
+                            <option value={15}>Var 15 min</option>
+                            <option value={60}>Var 60 min</option>
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleSite247(site)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border cursor-pointer disabled:opacity-50 ${
+                            isOn
+                              ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white hover:bg-[#1E40AF]'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <Activity className="w-3.5 h-3.5" />
+                          {isBusy ? 'Sparar...' : isOn ? '24/7 På' : 'Hosta 24/7'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {loading ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
-              Läser in 24/7-övervakningar...
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
+              Läser in 24/7-historik...
             </div>
-          ) : monitors.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
-              <p className="font-display text-lg font-semibold text-slate-900">
-                Inga 24/7-övervakade sidor ännu
-              </p>
-              <p className="mt-1.5 text-sm text-slate-600 max-w-md mx-auto">
-                Lägg till din Render-adress, din egen domän eller en av dina NordVärd-sidor för att
-                få automatisk drifttidslogg och keep-alive.
-              </p>
-            </div>
-          ) : (
+          ) : externalMonitors.length > 0 ? (
             <div className="space-y-4">
-              {monitors.map((m) => {
+              <h3 className="font-display text-base font-semibold text-slate-900">
+                Externa övervakade adresser
+              </h3>
+              {externalMonitors.map((m) => {
                 const statusColor = !m.enabled
                   ? 'bg-slate-300'
                   : m.lastStatus === 'up'
@@ -840,7 +972,35 @@ jobs:
                 );
               })}
             </div>
-          )}
+          ) : null}
+
+          {/* Optional AI .env configuration template (read-only, no key inputs in UI) */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Valfri <span className="font-mono text-sm">.env</span>-mall (endast om du använder AI)
+                </h3>
+                <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+                  Webbhotell, 24/7-val, Tunnelhotell och Website VPN fungerar helt utan AI-nyckel.
+                  Om du vill aktivera AI-byggaren eller AI-videostudion fyller du i{' '}
+                  <span className="font-mono text-xs text-slate-800">GEMINI_API_KEY</span> i serverns
+                  miljövariabler (Settings → Secrets eller Render → Environment).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyText(envTemplate, 'env-tpl', '.env-mall kopierad.')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer shrink-0"
+              >
+                {copiedId === 'env-tpl' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                Kopiera .env-mall
+              </button>
+            </div>
+            <pre className="bg-slate-900 text-slate-100 text-xs font-mono p-4 rounded-lg overflow-x-auto leading-relaxed">
+              {envTemplate}
+            </pre>
+          </div>
 
           {/* External Keep-Alive Helper */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">

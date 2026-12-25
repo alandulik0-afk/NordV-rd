@@ -16,6 +16,8 @@ interface OverviewViewProps {
   onPreviewSite: (site: HostedSite) => void;
   onUseTemplate: (template: SiteTemplate) => void;
   onOpenHostingSubTab: (subTab: HostingSubTab) => void;
+  isSignedIn: boolean;
+  onSignIn: () => Promise<unknown>;
 }
 
 export function OverviewView({
@@ -30,6 +32,8 @@ export function OverviewView({
   onPreviewSite,
   onUseTemplate,
   onOpenHostingSubTab,
+  isSignedIn,
+  onSignIn,
 }: OverviewViewProps) {
   const [quickPrompt, setQuickPrompt] = useState('');
   const totalViews = sites.reduce((sum, s) => sum + (s.views || 0), 0);
@@ -287,22 +291,57 @@ export function OverviewView({
         <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
           <div>
             <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-              Senast publicerade webbsidor
+              {isSignedIn ? 'Dina senast publicerade webbsidor' : 'Dina webbsidor'}
             </h2>
             <p className="mt-1.5 text-sm text-slate-600">
-              Varje kort nedan är en riktig sida som hostas direkt av NordVärd.
+              {isSignedIn
+                ? 'Varje kort nedan är en riktig sida som hostas direkt av NordVärd.'
+                : 'Logga in med Google för att se, hantera och ta bort dina webbsidor.'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('sites')}
-            className="text-sm font-medium text-slate-800 hover:text-[#1D4ED8] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Alla {sites.length} sidor
-            <ArrowRight className="w-4 h-4" />
-          </button>
+          {isSignedIn && (
+            <button
+              type="button"
+              onClick={() => onNavigate('sites')}
+              className="text-sm font-medium text-slate-800 hover:text-[#1D4ED8] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Alla {sites.length} sidor
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
+        {!isSignedIn ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
+            <h3 className="font-display text-lg font-semibold text-slate-900">
+              Logga in för att se dina hostade webbplatser
+            </h3>
+            <p className="text-sm text-slate-600 max-w-md mx-auto">
+              Dina webbplatser visas bara när du är inloggad så att ingen annan kan se eller ta
+              bort dina sidor.
+            </p>
+            <button
+              type="button"
+              onClick={() => void onSignIn().catch(() => {})}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            >
+              Logga in med Google
+            </button>
+          </div>
+        ) : sites.length === 0 ? (
+          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
+            <h3 className="font-display text-lg font-semibold text-slate-900">
+              Du har inga webbsidor ännu
+            </h3>
+            <button
+              type="button"
+              onClick={onCreateSite}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+            >
+              Skapa din första sida
+            </button>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {sites.slice(0, 3).map((site) => (
             <article
@@ -364,6 +403,7 @@ export function OverviewView({
             </article>
           ))}
         </div>
+        )}
       </section>
 
       {/* Starter Templates Row */}

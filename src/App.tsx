@@ -4,7 +4,6 @@ import type { User } from 'firebase/auth';
 import { auth, formatFirebaseAuthError, googleProvider } from './lib/firebase';
 import {
   deleteCloudSite,
-  listPublicSites,
   listUserSites,
   updateCloudSite,
 } from './lib/sitesStore';
@@ -59,6 +58,9 @@ function WorkspaceApp() {
 
   const [domainModalSite, setDomainModalSite] = useState<HostedSite | null>(null);
   const [syncingSlug, setSyncingSlug] = useState<string | null>(null);
+  const [enabled247Slugs, setEnabled247Slugs] = useState<Set<string>>(new Set());
+  const [monitorIdBySlug, setMonitorIdBySlug] = useState<Map<string, string>>(new Map());
+  const [toggling247Slug, setToggling247Slug] = useState<string | null>(null);
 
   const [previewState, setPreviewState] = useState<{
     open: boolean;
@@ -85,26 +87,29 @@ function WorkspaceApp() {
   }, []);
 
   const loadSites = useCallback(async (currentUser: User | null) => {
+    if (!currentUser) {
+      setSites([]);
+      setIsLoadingSites(false);
+      return;
+    }
     setIsLoadingSites(true);
     const merged = new Map<string, HostedSite>();
     try {
-      const [cloudPublic, serverRes] = await Promise.all([
-        listPublicSites().catch(() => [] as HostedSite[]),
+      const [ownCloudSites, serverRes] = await Promise.all([
+        listUserSites(currentUser.uid).catch(() => [] as HostedSite[]),
         fetch('/api/sites')
           .then((r) => (r.ok ? r.json() : { sites: [] }))
           .catch(() => ({ sites: [] })),
       ]);
 
-      cloudPublic.forEach((s) => merged.set(s.slug, s));
+      ownCloudSites.forEach((s) => merged.set(s.slug, s));
 
-      if (currentUser) {
-        const ownSites = await listUserSites(currentUser.uid).catch(() => [] as HostedSite[]);
-        ownSites.forEach((s) => merged.set(s.slug, s));
-      }
-
-      const localSeeded: HostedSite[] = Array.isArray(serverRes.sites) ? serverRes.sites : [];
-      localSeeded.forEach((s) => {
-        if (!merged.has(s.slug)) merged.set(s.slug, s);
+      const serverSites: HostedSite[] = Array.isArray(serverRes.sites) ? serverRes.sites : [];
+      serverSites.forEach((s) => {
+        // Show server-hosted sites owned by this user or legacy unowned sites
+        if ((!s.ownerId || s.ownerId === currentUser.uid) && !merged.has(s.slug)) {
+          merged.set(s.slug, s);
+        }
       });
 
       setSites(
@@ -133,9 +138,69 @@ function WorkspaceApp() {
     loadSites(user);
   }, [authReady, user, loadSites]);
 
+  const fetchMonitors = useCallback(async () => {
+    try {
+      const res = await fetch('/api/hosting247');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        monitors?: Array<{ id: string; siteSlug?: string; enabled: boolean }>;
+      };
+      const nextSlugs = new Set<string>();
+      const nextMap = new Map<string, string>();
+      for (const m of data.monitors || []) {
+        if (m.siteSlug) {
+          nextMap.set(m.siteSlug, m.id);
+          if (m.enabled) nextSlugs.add(m.siteSlug);
+        }
+      }
+      setEnabled247Slugs(nextSlugs);
+      setMonitorIdBySlug(nextMap);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     fetchVideos();
-  }, [fetchVideos]);
+    fetchMonitors();
+  }, [fetchVideos, fetchMonitors]);
+
+  useEffect(() => {
+    if (activeTab === 'sites') {
+      void fetchMonitors();
+    }
+  }, [activeTab, fetchMonitors]);
+
+  const handleToggleSite247 = async (site: HostedSite) => {
+    const existingId = monitorIdBySlug.get(site.slug);
+    setToggling247Slug(site.slug);
+    try {
+      if (existingId) {
+        const res = await fetch(`/api/monitors/${existingId}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Kunde inte stänga av 24/7.');
+        showToast(`24/7 stängdes av för "${site.title}".`);
+      } else {
+        const res = await fetch('/api/monitors', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: site.title,
+            siteSlug: site.slug,
+            intervalMinutes: 5,
+            keepAlive: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Kunde inte aktivera 24/7.');
+        showToast(`24/7 aktiverades för "${site.title}".`);
+      }
+      await fetchMonitors();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Kunde inte uppdatera 24/7.');
+    } finally {
+      setToggling247Slug(null);
+    }
+  };
 
   const handleSignIn = async (): Promise<User | null> => {
     try {
@@ -166,6 +231,7 @@ function WorkspaceApp() {
     });
     setBuilderState({ open: false });
     setActiveTab('sites');
+    void fetchMonitors();
     showToast(
       saved.ownerId
         ? `Publicerad permanent i molnet! Live på /s/${saved.slug}`
@@ -173,11 +239,39 @@ function WorkspaceApp() {
     );
   };
 
-  const handleDeleteSite = async (slug: string) => {
+  const handleDeleteSite = async (site: HostedSite) => {
+    if (!user) {
+      showToast('Logga in för att ta bort webbsidor.');
+      return;
+    }
     try {
-      await deleteCloudSite(slug);
-      setSites((prev) => prev.filter((s) => s.slug !== slug));
-      showToast('Webbsidan togs bort.');
+      let deletedSomething = false;
+      if (site.ownerId && site.ownerId === user.uid) {
+        await deleteCloudSite(site.slug).catch(() => {
+          // May only exist on Express server
+        });
+        deletedSomething = true;
+      }
+
+      const serverDelRes = await fetch(`/api/sites/${encodeURIComponent(site.slug)}`, {
+        method: 'DELETE',
+      }).catch(() => null);
+      if (serverDelRes && serverDelRes.ok) {
+        deletedSomething = true;
+      }
+
+      const monitorId = monitorIdBySlug.get(site.slug);
+      if (monitorId) {
+        await fetch(`/api/monitors/${monitorId}`, { method: 'DELETE' }).catch(() => {});
+        await fetchMonitors();
+      }
+
+      if (!deletedSomething) {
+        throw new Error('Kunde inte ta bort webbsidan.');
+      }
+
+      setSites((prev) => prev.filter((s) => s.slug !== site.slug));
+      showToast(`Webbsidan "${site.title}" togs bort.`);
     } catch {
       showToast('Kunde inte ta bort webbsidan.');
     }
@@ -310,6 +404,8 @@ function WorkspaceApp() {
               setHostingSubTab(subTab);
               setActiveTab('tunnel');
             }}
+            isSignedIn={Boolean(user)}
+            onSignIn={handleSignIn}
           />
         )}
 
@@ -319,6 +415,9 @@ function WorkspaceApp() {
             isLoading={isLoadingSites}
             user={user}
             syncingSlug={syncingSlug}
+            enabled247Slugs={enabled247Slugs}
+            toggling247Slug={toggling247Slug}
+            onToggle247={handleToggleSite247}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onCreateSite={() => setBuilderState({ open: true })}
@@ -344,6 +443,8 @@ function WorkspaceApp() {
             sites={sites}
             initialSubTab={hostingSubTab}
             onNotify={showToast}
+            isSignedIn={Boolean(user)}
+            onSignIn={handleSignIn}
           />
         )}
 
