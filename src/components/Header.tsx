@@ -9,6 +9,7 @@ interface HeaderProps {
 const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: 'overview', label: 'Översikt' },
   { id: 'sites', label: 'Mina sidor' },
+  { id: 'tunnel', label: '24/7 & VPN' },
   { id: 'video', label: 'Videostudio' },
   { id: 'templates', label: 'Mallar' },
 ];

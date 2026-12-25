@@ -1,4 +1,4 @@
-export type NavTab = 'overview' | 'sites' | 'video' | 'templates';
+export type NavTab = 'overview' | 'sites' | 'tunnel' | 'video' | 'templates';
 
 export type SiteCategory = 'Portfölj' | 'Restaurang' | 'Företag' | 'Produkt' | 'Övrigt';
 
@@ -79,3 +79,58 @@ export interface SiteTemplate {
   thumbnailUrl: string;
   html: string;
 }
+
+export interface MonitorCheck {
+  timestamp: string;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface MonitorTarget {
+  id: string;
+  name: string;
+  url: string;
+  siteSlug?: string;
+  intervalMinutes: number;
+  enabled: boolean;
+  keepAlive: boolean;
+  createdAt: string;
+  lastCheckedAt: string | null;
+  lastStatus: 'up' | 'down' | 'pending';
+  lastStatusCode: number | null;
+  lastLatencyMs: number | null;
+  lastError?: string;
+  consecutiveFailures: number;
+  totalChecks: number;
+  totalOk: number;
+  uptimePercent: number;
+  avgLatencyMs: number;
+  checks: MonitorCheck[];
+}
+
+export interface TunnelRoute {
+  slug: string;
+  name: string;
+  targetUrl: string;
+  description: string;
+  enabled: boolean;
+  isPrivate: boolean;
+  accessKey?: string;
+  createdAt: string;
+  updatedAt: string;
+  requestCount: number;
+  lastRequestAt: string | null;
+  lastStatusCode: number | null;
+  lastLatencyMs: number | null;
+  lastError?: string;
+}
+
+export interface Hosting247ServerInfo {
+  uptimeSec: number;
+  appOrigin: string;
+  nodeVersion: string;
+  timestamp: string;
+}
+

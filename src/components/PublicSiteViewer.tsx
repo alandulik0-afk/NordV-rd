@@ -78,7 +78,8 @@ export function PublicSiteViewer({ slug }: PublicSiteViewerProps) {
     <iframe
       title={site.title}
       srcDoc={site.html}
-      sandbox=""
+      sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
+      referrerPolicy="no-referrer"
       className="fixed inset-0 w-screen h-screen border-0 bg-white"
     />
   );

@@ -49,11 +49,12 @@ export function GitHubRepoPicker({ importingRepo, onSelectRepo }: GitHubRepoPick
   const [visibilityFilter, setVisibilityFilter] = useState<'all' | 'public' | 'private'>('all');
   const [error, setError] = useState<string | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
+  const [serverRedirectUri, setServerRedirectUri] = useState<string>('');
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
 
-  const callbackUrl = `${window.location.origin}/auth/callback`;
+  const callbackUrl = serverRedirectUri || `${window.location.origin}/auth/callback`;
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -94,8 +95,10 @@ export function GitHubRepoPicker({ importingRepo, onSelectRepo }: GitHubRepoPick
         configured?: boolean;
         connected?: boolean;
         user?: GitHubUser | null;
+        redirectUri?: string;
       };
       setConfigured(data.configured !== false);
+      if (data.redirectUri) setServerRedirectUri(data.redirectUri);
       const isNowConnected = Boolean(data.connected);
       setConnected(isNowConnected);
       setGhUser(data.user || null);
@@ -261,27 +264,33 @@ export function GitHubRepoPicker({ importingRepo, onSelectRepo }: GitHubRepoPick
             <p className="text-slate-600 leading-relaxed">
               Lägg till <span className="font-mono text-slate-900">GITHUB_CLIENT_ID</span> och{' '}
               <span className="font-mono text-slate-900">GITHUB_CLIENT_SECRET</span> från en
-              GitHub OAuth App med callback-adressen nedan:
+              GitHub OAuth App med callback-adressen nedan.
             </p>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 min-w-0 truncate px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] font-mono text-slate-800">
-                {callbackUrl}
-              </code>
-              <button
-                type="button"
-                onClick={handleCopyCallback}
-                className="p-1.5 text-slate-600 hover:text-slate-900 border border-slate-200 rounded cursor-pointer shrink-0"
-                title="Kopiera callback-adress"
-              >
-                {copiedCallback ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-700" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
           </div>
         )}
+
+        <div className="pt-2 border-t border-slate-200 space-y-1.5">
+          <div className="text-[11px] text-slate-500">
+            Callback-URL som måste matcha i din GitHub OAuth App:
+          </div>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 min-w-0 truncate px-2 py-1 bg-white border border-slate-200 rounded text-[11px] font-mono text-slate-800">
+              {callbackUrl}
+            </code>
+            <button
+              type="button"
+              onClick={handleCopyCallback}
+              className="p-1.5 text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded cursor-pointer shrink-0"
+              title="Kopiera callback-adress"
+            >
+              {copiedCallback ? (
+                <Check className="w-3.5 h-3.5 text-emerald-700" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
 
         {error && (
           <p role="alert" className="text-xs text-red-700 font-medium">

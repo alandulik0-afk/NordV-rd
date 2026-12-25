@@ -17,6 +17,7 @@ import {
   consumeOAuthState,
   createOAuthState,
   deleteSessionToken,
+  getAppUrl,
   getRedirectUri,
   getSessionEntry,
   getSessionToken,
@@ -24,6 +25,8 @@ import {
   renderOAuthCallbackHtml,
   saveSessionToken,
 } from './server/oauthHelpers.ts';
+import { registerHosting247Routes } from './server/hosting247.ts';
+import { registerWebVpnRoutes } from './server/webVpn.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -53,7 +56,18 @@ const mediaBetaAi = new GoogleGenAI({
 });
 
 const VALID_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?$/;
-const RESERVED_SLUGS = new Set(['api', 's', 'v', 'assets', 'src', 'node_modules', 'admin', 'login']);
+const RESERVED_SLUGS = new Set([
+  'api',
+  's',
+  'v',
+  't',
+  'assets',
+  'src',
+  'node_modules',
+  'admin',
+  'login',
+  'health',
+]);
 const ALLOWED_CATEGORIES = new Set(['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt']);
 const ALLOWED_STYLES = new Set(['nordic', 'editorial_dark', 'architect', 'cobalt_studio']);
 const MAX_HTML_BYTES = 1_500_000;
@@ -69,6 +83,11 @@ interface StoredSite {
   createdAt: string;
   updatedAt: string;
   thumbnailUrl?: string;
+  sourceType?: string;
+  sourceUrl?: string;
+  githubRepo?: string;
+  githubBranch?: string;
+  githubPath?: string;
 }
 
 interface StoredVideo {
@@ -534,6 +553,7 @@ async function startServer() {
       configured,
       connected: Boolean(entry),
       user: entry?.user || null,
+      redirectUri: getRedirectUri('/auth/callback'),
     });
   });
 
@@ -658,7 +678,19 @@ async function startServer() {
   });
 
   app.post('/api/sites', (req: Request, res: Response) => {
-    const { title, slug: rawSlug, description, category, html, thumbnailUrl } = req.body ?? {};
+    const {
+      title,
+      slug: rawSlug,
+      description,
+      category,
+      html,
+      thumbnailUrl,
+      sourceType,
+      sourceUrl,
+      githubRepo,
+      githubBranch,
+      githubPath,
+    } = req.body ?? {};
     const slug = normalizeSlug(rawSlug || title);
     if (!slug || !VALID_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) {
       res.status(400).json({
@@ -694,6 +726,7 @@ async function startServer() {
         : undefined;
 
     const now = new Date().toISOString();
+    const allowedSources = new Set(['ai', 'html', 'github', 'url', 'template']);
     const newSite: StoredSite = {
       slug,
       title: title.trim(),
@@ -704,6 +737,17 @@ async function startServer() {
       createdAt: now,
       updatedAt: now,
       thumbnailUrl: safeThumb,
+      sourceType:
+        typeof sourceType === 'string' && allowedSources.has(sourceType) ? sourceType : undefined,
+      sourceUrl: typeof sourceUrl === 'string' && sourceUrl.trim() ? sourceUrl.trim().slice(0, 500) : undefined,
+      githubRepo:
+        typeof githubRepo === 'string' && githubRepo.trim() ? githubRepo.trim().slice(0, 140) : undefined,
+      githubBranch:
+        typeof githubBranch === 'string' && githubBranch.trim()
+          ? githubBranch.trim().slice(0, 100)
+          : undefined,
+      githubPath:
+        typeof githubPath === 'string' && githubPath.trim() ? githubPath.trim().slice(0, 240) : undefined,
     };
 
     sites.unshift(newSite);
@@ -789,13 +833,14 @@ async function startServer() {
       }
     }
 
-    // Strictly isolate untrusted user HTML from host origin script execution
+    // Isolate untrusted hosted sites in a unique opaque (null) origin without allow-same-origin
+    // so hosted HTML/CSS/JS/forms work while remaining blocked from NordVärd cookies, storage, and APIs.
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self' 'unsafe-inline' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' data: blob:; script-src 'none'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self';"
+      "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self';"
     );
     res.send(site.html);
   });
@@ -2061,6 +2106,18 @@ async function startServer() {
       foundTxt: foundTxt.filter((t) => t.startsWith('nordvard-')).slice(0, 5),
       checkedAt: new Date().toISOString(),
     });
+  });
+
+  // ── 24/7 Webbhotell & Tunnelhotell Routes ─────────────────────────────────
+  registerHosting247Routes(app, {
+    dataDir: DATA_DIR,
+    getAppOrigin: getAppUrl,
+    hasLocalSite: (slug) => readSites().some((s) => s.slug === slug),
+  });
+
+  // ── Website VPN (Server-Side Private Web Proxy) ───────────────────────────
+  registerWebVpnRoutes(app, {
+    getAppOrigin: getAppUrl,
   });
 
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────

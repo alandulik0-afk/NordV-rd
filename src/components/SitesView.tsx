@@ -296,8 +296,10 @@ export function SitesView({
                           </span>
                         ) : isCloud ? (
                           'Molnet (permanent)'
-                        ) : (
+                        ) : ['nordisk-form', 'kaffe-haga', 'studio-solvik'].includes(site.slug) ? (
                           'Exempelsida'
+                        ) : (
+                          'Server (direkt)'
                         )}
                       </td>
                       <td className="py-4 px-4 text-right text-slate-700 tabular-nums whitespace-nowrap">

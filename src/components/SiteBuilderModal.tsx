@@ -372,7 +372,7 @@ export function SiteBuilderModal({
     }
   };
 
-  const handlePublish = async () => {
+  const handlePublish = async (forceServerHost = false) => {
     const cleanTitle = title.trim();
     const cleanSlug = slugify(slug || cleanTitle);
     if (!cleanTitle) {
@@ -381,10 +381,6 @@ export function SiteBuilderModal({
     }
     if (!cleanSlug || cleanSlug.length < 2) {
       setError('Ange en giltig adress (minst 2 tecken, a–z, 0–9, bindestreck).');
-      return;
-    }
-    if (!user) {
-      setError('Logga in med Google först för att spara och hosta webbsidan permanent i molnet.');
       return;
     }
 
@@ -398,6 +394,28 @@ export function SiteBuilderModal({
         ...(connectedGithubBranch ? { githubBranch: connectedGithubBranch } : {}),
         ...(connectedGithubPath ? { githubPath: connectedGithubPath } : {}),
       };
+
+      if (!user || forceServerHost) {
+        const res = await fetch('/api/sites', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slug: cleanSlug,
+            title: cleanTitle,
+            description: description.trim(),
+            category,
+            html,
+            thumbnailUrl,
+            ...connectionPatch,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.site) {
+          throw new Error(data.error || 'Kunde inte hosta sidan på servern.');
+        }
+        onSaved(data.site as HostedSite);
+        return;
+      }
 
       if (isEditing && initialSite) {
         await updateCloudSite(initialSite.slug, {
@@ -497,23 +515,38 @@ export function SiteBuilderModal({
 
           <div className="flex items-center gap-2 shrink-0">
             {!user ? (
-              <button
-                type="button"
-                onClick={handleSignInClick}
-                disabled={isSigningIn}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
-              >
-                {isSigningIn ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <LogIn className="w-4 h-4" />
-                )}
-                Logga in för att publicera
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleSignInClick}
+                  disabled={isSigningIn}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-60"
+                >
+                  {isSigningIn ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <LogIn className="w-3.5 h-3.5" />
+                  )}
+                  Logga in (molnet)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePublish(true)}
+                  disabled={isSaving || isGenerating}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {isSaving ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
+                  Hosta direkt
+                </button>
+              </>
             ) : (
               <button
                 type="button"
-                onClick={handlePublish}
+                onClick={() => handlePublish(false)}
                 disabled={isSaving || isGenerating}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
               >
@@ -1027,7 +1060,8 @@ export function SiteBuilderModal({
                 <iframe
                   title="Direktvisning av webbsida"
                   srcDoc={html}
-                  sandbox=""
+                  sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
+                  referrerPolicy="no-referrer"
                   className="w-full h-full border-0 bg-white"
                 />
               </div>

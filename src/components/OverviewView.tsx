@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { ArrowRight, ArrowUpRight, Film, Globe, LayoutTemplate, Wand2 } from 'lucide-react';
+import { Activity, ArrowRight, ArrowUpRight, Film, Globe, LayoutTemplate, Shield, Wand2 } from 'lucide-react';
 import type { HostedSite, HostedVideo, NavTab, SiteTemplate } from '../types';
+import type { HostingSubTab } from './TunnelHostingView';
 import { HERO_IMAGE } from '../data/templates';
 
 interface OverviewViewProps {
@@ -14,6 +15,7 @@ interface OverviewViewProps {
   onImportGithub: () => void;
   onPreviewSite: (site: HostedSite) => void;
   onUseTemplate: (template: SiteTemplate) => void;
+  onOpenHostingSubTab: (subTab: HostingSubTab) => void;
 }
 
 export function OverviewView({
@@ -27,6 +29,7 @@ export function OverviewView({
   onImportGithub,
   onPreviewSite,
   onUseTemplate,
+  onOpenHostingSubTab,
 }: OverviewViewProps) {
   const [quickPrompt, setQuickPrompt] = useState('');
   const totalViews = sites.reduce((sum, s) => sum + (s.views || 0), 0);
@@ -96,10 +99,18 @@ export function OverviewView({
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate('video')}
+                onClick={() => onOpenHostingSubTab('always-on')}
+                className="font-medium text-slate-700 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
+              >
+                24/7 & Tunnelhotell
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenHostingSubTab('vpn')}
                 className="font-medium text-[#1D4ED8] hover:text-[#1E40AF] inline-flex items-center gap-1 cursor-pointer"
               >
-                AI-videostudion
+                Website VPN
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -206,6 +217,64 @@ export function OverviewView({
                 className="text-sm font-medium text-[#1D4ED8] hover:text-[#1E40AF] inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Skapa video
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-7 flex flex-col justify-between">
+            <div>
+              <Activity className="w-5 h-5 text-[#1D4ED8] mb-5" />
+              <h3 className="font-display text-xl font-semibold text-slate-900">
+                03. 24/7 Webbhotell & Tunnelhotell
+              </h3>
+              <p className="mt-2.5 text-[15px] text-slate-600 leading-relaxed">
+                Övervaka dina sidor automatiskt dygnet runt med keep-alive mot vilande servrar, och
+                vidarebefordra publika webbtjänster via egna{' '}
+                <span className="font-mono text-sm text-slate-800">/t/namn</span>-tunnlar med
+                valfri åtkomstnyckel.
+              </p>
+            </div>
+            <div className="mt-6 pt-5 border-t border-slate-100 flex items-center gap-5">
+              <button
+                type="button"
+                onClick={() => onOpenHostingSubTab('always-on')}
+                className="text-sm font-medium text-[#1D4ED8] hover:text-[#1E40AF] inline-flex items-center gap-1 cursor-pointer"
+              >
+                24/7-övervakning
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenHostingSubTab('tunnels')}
+                className="text-sm font-medium text-slate-700 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
+              >
+                Tunnelhotell
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-7 flex flex-col justify-between">
+            <div>
+              <Shield className="w-5 h-5 text-[#1D4ED8] mb-5" />
+              <h3 className="font-display text-xl font-semibold text-slate-900">
+                04. Website VPN (Privat serverproxy)
+              </h3>
+              <p className="mt-2.5 text-[15px] text-slate-600 leading-relaxed">
+                Öppna publika webbsidor privat genom NordVärds server. Din IP-adress döljs,
+                spårningscookies rensas och Referer-headers tas bort i en isolerad sandlådemiljö.
+              </p>
+            </div>
+            <div className="mt-6 pt-5 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => onOpenHostingSubTab('vpn')}
+                className="text-sm font-medium text-[#1D4ED8] hover:text-[#1E40AF] inline-flex items-center gap-1 cursor-pointer"
+              >
+                Öppna Website VPN
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

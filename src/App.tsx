@@ -13,6 +13,8 @@ import { OverviewView } from './components/OverviewView';
 import { SitesView } from './components/SitesView';
 import { TemplatesView } from './components/TemplatesView';
 import { VideoStudioView } from './components/VideoStudioView';
+import { TunnelHostingView } from './components/TunnelHostingView';
+import type { HostingSubTab } from './components/TunnelHostingView';
 import { SiteBuilderModal } from './components/SiteBuilderModal';
 import { SitePreviewModal } from './components/SitePreviewModal';
 import { DomainConnectModal } from './components/DomainConnectModal';
@@ -37,6 +39,7 @@ export default function App() {
 
 function WorkspaceApp() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [hostingSubTab, setHostingSubTab] = useState<HostingSubTab>('always-on');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -163,7 +166,11 @@ function WorkspaceApp() {
     });
     setBuilderState({ open: false });
     setActiveTab('sites');
-    showToast(`Publicerad permanent i molnet! Live på /s/${saved.slug}`);
+    showToast(
+      saved.ownerId
+        ? `Publicerad permanent i molnet! Live på /s/${saved.slug}`
+        : `Hostad direkt på servern! Live på /s/${saved.slug}`
+    );
   };
 
   const handleDeleteSite = async (slug: string) => {
@@ -299,6 +306,10 @@ function WorkspaceApp() {
               })
             }
             onUseTemplate={(template) => setBuilderState({ open: true, template })}
+            onOpenHostingSubTab={(subTab) => {
+              setHostingSubTab(subTab);
+              setActiveTab('tunnel');
+            }}
           />
         )}
 
@@ -325,6 +336,14 @@ function WorkspaceApp() {
               })
             }
             onDeleteSite={handleDeleteSite}
+          />
+        )}
+
+        {activeTab === 'tunnel' && (
+          <TunnelHostingView
+            sites={sites}
+            initialSubTab={hostingSubTab}
+            onNotify={showToast}
           />
         )}
 
@@ -370,6 +389,13 @@ function WorkspaceApp() {
               className="hover:text-slate-900 cursor-pointer"
             >
               Mina sidor
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('tunnel')}
+              className="hover:text-slate-900 cursor-pointer"
+            >
+              24/7 & VPN
             </button>
             <button
               type="button"

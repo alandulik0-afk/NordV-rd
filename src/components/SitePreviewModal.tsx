@@ -132,7 +132,8 @@ export function SitePreviewModal({
             <iframe
               title={`Förhandsgranskning: ${title}`}
               srcDoc={html}
-              sandbox=""
+              sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
+              referrerPolicy="no-referrer"
               className="w-full h-full border-0 bg-white"
             />
           </div>

@@ -32,7 +32,10 @@ export const STATE_COOKIE_NAME = 'oauth_state_nonce';
 export const SESSION_COOKIE_NAME = 'oauth_session';
 
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+  const raw =
+    process.env['APP_URL'] ||
+    process.env['RENDER_EXTERNAL_URL'] ||
+    'http://localhost:3000';
   return raw.replace(/\/+$/, '');
 }
 
