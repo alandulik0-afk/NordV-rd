@@ -6,9 +6,12 @@ import {
   Download,
   Eye,
   EyeOff,
+  Globe,
   Loader2,
   Plug,
+  Plus,
   RefreshCw,
+  Trash2,
   Unplug,
 } from 'lucide-react';
 
@@ -39,6 +42,7 @@ interface CfAccountTunnel {
 interface CfAccountState {
   connected: boolean;
   authConfigured: boolean;
+  authMode?: 'user' | 'server_default' | 'none';
   cliLoggedIn: boolean;
   cloudflaredInstalled: boolean;
   accounts: Array<{ id: string; name: string }>;
@@ -59,6 +63,16 @@ export function CloudflareTokenConnector({
   const [accountState, setAccountState] = useState<CfAccountState | null>(null);
   const [loadingAccount, setLoadingAccount] = useState(false);
   const [selectingTunnelId, setSelectingTunnelId] = useState<string | null>(null);
+  const [newTunnelName, setNewTunnelName] = useState('');
+  const [creatingTunnel, setCreatingTunnel] = useState(false);
+  const [editingTunnelId, setEditingTunnelId] = useState<string | null>(null);
+  const [ingressHostname, setIngressHostname] = useState('');
+  const [ingressRules, setIngressRules] = useState<Array<{ hostname: string; service: string }>>([]);
+  const [savingIngress, setSavingIngress] = useState(false);
+  const [deletingTunnelId, setDeletingTunnelId] = useState<string | null>(null);
+  const [showCfLogin, setShowCfLogin] = useState(false);
+  const [cfLoginToken, setCfLoginToken] = useState('');
+  const [cfLoggingIn, setCfLoggingIn] = useState(false);
   const [token, setToken] = useState('');
   const [port, setPort] = useState('3000');
   const [showToken, setShowToken] = useState(false);
@@ -126,6 +140,148 @@ export function CloudflareTokenConnector({
       setError(err instanceof Error ? err.message : 'Kunde inte koppla vald tunnel.');
     } finally {
       setSelectingTunnelId(null);
+    }
+  };
+
+  const handleCreateRemoteTunnel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const accountId = accountState?.accounts[0]?.id;
+    if (!accountId || newTunnelName.trim().length < 2) {
+      setError('Ange ett tunnelnamn (minst 2 tecken).');
+      return;
+    }
+    setError(null);
+    setCreatingTunnel(true);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId, name: newTunnelName.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte skapa tunnel.');
+      setNewTunnelName('');
+      onNotify(`Skapade fjärrtunnel "${data.tunnel.name}" i Cloudflare.`);
+      await loadAccount();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte skapa tunnel.');
+    } finally {
+      setCreatingTunnel(false);
+    }
+  };
+
+  const handleOpenIngress = async (tun: CfAccountTunnel) => {
+    if (editingTunnelId === tun.id) {
+      setEditingTunnelId(null);
+      return;
+    }
+    setEditingTunnelId(tun.id);
+    setIngressRules([]);
+    try {
+      const res = await fetch(
+        `/api/cloudflare-tunnel/ingress?accountId=${encodeURIComponent(tun.accountId)}&tunnelId=${encodeURIComponent(tun.id)}`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setIngressRules(Array.isArray(data.rules) ? data.rules : []);
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+
+  const handleSaveIngress = async (tun: CfAccountTunnel) => {
+    const numPort = Number(port.trim());
+    if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
+      setError('Ange en giltig localhost-port (1–65535).');
+      return;
+    }
+    if (!ingressHostname.trim()) {
+      setError('Ange domän/subdomän (t.ex. app.dindoman.se).');
+      return;
+    }
+    setError(null);
+    setSavingIngress(true);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/ingress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: tun.accountId,
+          tunnelId: tun.id,
+          hostname: ingressHostname.trim(),
+          port: numPort,
+          protocol: 'http',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte uppdatera domän/port.');
+      setIngressRules(Array.isArray(data.rules) ? data.rules : []);
+      setIngressHostname('');
+      onNotify(data.message || 'Fjärrtunneln uppdaterades!');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte uppdatera domän/port.');
+    } finally {
+      setSavingIngress(false);
+    }
+  };
+
+  const handleDeleteRemoteTunnel = async (tun: CfAccountTunnel) => {
+    setError(null);
+    setDeletingTunnelId(tun.id);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/remote', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: tun.accountId, tunnelId: tun.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte ta bort tunneln.');
+      onNotify(`Tog bort fjärrtunnel "${tun.name}".`);
+      await loadAccount();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte ta bort tunneln.');
+    } finally {
+      setDeletingTunnelId(null);
+    }
+  };
+
+  const handleCfSessionLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cfLoginToken.trim()) {
+      setError('Klistra in din egen Cloudflare API-token för att logga in.');
+      return;
+    }
+    setError(null);
+    setCfLoggingIn(true);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/session/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiToken: cfLoginToken.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte logga in mot Cloudflare.');
+      setAccountState(data);
+      setCfLoginToken('');
+      setShowCfLogin(false);
+      onNotify(
+        `Inloggad på ditt Cloudflare-konto (${data.accounts?.[0]?.name || 'ansluten'}) — ${data.tunnels?.length ?? 0} tunnlar hämtade.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte logga in mot Cloudflare.');
+    } finally {
+      setCfLoggingIn(false);
+    }
+  };
+
+  const handleCfSessionLogout = async () => {
+    try {
+      await fetch('/api/cloudflare-tunnel/session/logout', { method: 'POST' });
+      onNotify('Utloggad från ditt Cloudflare-konto.');
+      await loadAccount();
+    } catch {
+      setError('Kunde inte logga ut.');
     }
   };
 
@@ -250,14 +406,17 @@ export function CloudflareTokenConnector({
       {/* Cloudflare account login & tunnel picker */}
       <div className="bg-slate-50/80 border border-slate-200 rounded-lg p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Cloud className="w-4 h-4 text-[#1D4ED8]" />
             <span className="text-sm font-semibold text-slate-900">
               Cloudflare-inloggning & välj tunnel
             </span>
             {accountState?.connected ? (
               <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                Inloggad ({accountState.tunnels.length} tunnlar)
+                {accountState.authMode === 'user'
+                  ? `Ditt konto (${accountState.accounts[0]?.name || 'inloggad'})`
+                  : `Serverns konto (${accountState.accounts[0]?.name || 'standard'})`}{' '}
+                · {accountState.tunnels.length} tunnlar
               </span>
             ) : accountState?.cliLoggedIn ? (
               <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
@@ -265,69 +424,217 @@ export function CloudflareTokenConnector({
               </span>
             ) : null}
           </div>
-          <button
-            type="button"
-            disabled={loadingAccount}
-            onClick={() => void loadAccount()}
-            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingAccount ? 'animate-spin' : ''}`} />
-            Hämta tunnlar
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowCfLogin((v) => !v)}
+              className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+            >
+              {accountState?.authMode === 'user'
+                ? 'Byt konto'
+                : accountState?.connected
+                  ? 'Logga in med eget konto'
+                  : 'Logga in med Cloudflare'}
+            </button>
+            {accountState?.authMode === 'user' && (
+              <button
+                type="button"
+                onClick={() => void handleCfSessionLogout()}
+                className="text-xs font-medium text-slate-600 hover:text-red-700 cursor-pointer"
+              >
+                Logga ut
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={loadingAccount}
+              onClick={() => void loadAccount()}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingAccount ? 'animate-spin' : ''}`} />
+              Hämta
+            </button>
+          </div>
         </div>
 
-        {accountState?.connected ? (
-          accountState.tunnels.length === 0 ? (
+        {(showCfLogin || !accountState?.connected) && (
+          <form
+            onSubmit={handleCfSessionLogin}
+            className="bg-white border border-slate-200 rounded-md p-3.5 space-y-2.5"
+          >
             <p className="text-xs text-slate-600">
-              Inga tunnlar hittades i ditt Cloudflare-konto ännu. Skapa en i Cloudflare Zero Trust →
-              Networks → Tunnels och klicka sedan på <strong>Hämta tunnlar</strong>.
+              Logga in med <strong>ditt eget Cloudflare-konto</strong> (API-token med behörighet{' '}
+              <em>Cloudflare Tunnel: Edit</em> + <em>Account Settings: Read</em>). Token sparas
+              endast i din privata serversession (HttpOnly-cookie) och delas inte med andra.
             </p>
-          ) : (
-            <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-md overflow-hidden">
-              {accountState.tunnels.map((tun) => {
-                const isHealthy = tun.status === 'healthy';
-                const isSelecting = selectingTunnelId === tun.id;
-                return (
-                  <div
-                    key={tun.id}
-                    className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            isHealthy ? 'bg-emerald-600' : 'bg-slate-300'
-                          }`}
-                        />
-                        <span className="text-xs font-semibold text-slate-900 truncate">
-                          {tun.name}
-                        </span>
-                        <span className="text-[11px] text-slate-500">
-                          {tun.status} · {tun.connections} ansl.
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 pl-4 truncate">
-                        {tun.accountName} · {tun.id}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isSelecting}
-                      onClick={() => void handleSelectTunnel(tun)}
-                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-                    >
-                      {isSelecting ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Plug className="w-3.5 h-3.5" />
-                      )}
-                      Välj & koppla (:{safePort})
-                    </button>
-                  </div>
-                );
-              })}
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                value={cfLoginToken}
+                onChange={(e) => setCfLoginToken(e.target.value)}
+                placeholder="Klistra in din Cloudflare API-token..."
+                autoComplete="off"
+                className="flex-1 px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+              />
+              <button
+                type="submit"
+                disabled={cfLoggingIn}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                {cfLoggingIn ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5" />
+                )}
+                Logga in & hämta tunnlar
+              </button>
             </div>
-          )
+          </form>
+        )}
+
+        {accountState?.connected ? (
+          <div className="space-y-3">
+            {accountState.accounts.length > 0 && (
+              <form onSubmit={handleCreateRemoteTunnel} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={newTunnelName}
+                  onChange={(e) => setNewTunnelName(e.target.value)}
+                  placeholder="Skapa ny fjärrtunnel (t.ex. nordvard-hemma)"
+                  className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingTunnel}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {creatingTunnel ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  Skapa fjärrtunnel
+                </button>
+              </form>
+            )}
+
+            {accountState.tunnels.length === 0 ? (
+              <p className="text-xs text-slate-600">
+                Inga tunnlar hittades ännu. Skapa din första fjärrtunnel direkt ovan utan att
+                öppna terminalen.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-md overflow-hidden">
+                {accountState.tunnels.map((tun) => {
+                  const isHealthy = tun.status === 'healthy';
+                  const isSelecting = selectingTunnelId === tun.id;
+                  const isEditing = editingTunnelId === tun.id;
+                  const isDeleting = deletingTunnelId === tun.id;
+                  return (
+                    <div key={tun.id} className="divide-y divide-slate-100">
+                      <div className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${
+                                isHealthy ? 'bg-emerald-600' : 'bg-slate-300'
+                              }`}
+                            />
+                            <span className="text-xs font-semibold text-slate-900 truncate">
+                              {tun.name}
+                            </span>
+                            <span className="text-[11px] text-slate-500">
+                              {tun.status} · {tun.connections} ansl.
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 pl-4 truncate">
+                            {tun.accountName} · {tun.id}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenIngress(tun)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer whitespace-nowrap"
+                          >
+                            <Globe className="w-3.5 h-3.5" />
+                            Domän & port
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSelecting}
+                            onClick={() => void handleSelectTunnel(tun)}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {isSelecting ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Plug className="w-3.5 h-3.5" />
+                            )}
+                            Välj (:{safePort})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => void handleDeleteRemoteTunnel(tun)}
+                            title="Ta bort tunnel"
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div className="px-4 py-3 bg-slate-50/70 space-y-2.5">
+                          <div className="text-[11px] font-medium text-slate-700">
+                            Fjärrstyr Public Hostname → http://localhost:{safePort} (ingen åtkomst
+                            till datorn krävs)
+                          </div>
+                          {ingressRules.length > 0 && (
+                            <div className="space-y-1">
+                              {ingressRules.map((rule) => (
+                                <div
+                                  key={rule.hostname}
+                                  className="text-[11px] font-mono text-slate-600 flex items-center gap-2"
+                                >
+                                  <span className="text-[#1D4ED8]">{rule.hostname}</span>
+                                  <span>→</span>
+                                  <span>{rule.service}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={ingressHostname}
+                              onChange={(e) => setIngressHostname(e.target.value)}
+                              placeholder="t.ex. app.dindoman.se"
+                              className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-[#1D4ED8]"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingIngress}
+                              onClick={() => void handleSaveIngress(tun)}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {savingIngress ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Check className="w-3 h-3" />
+                              )}
+                              Peka mot :{safePort}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : (
           <div className="space-y-2.5 text-xs text-slate-600">
             {accountState?.error && (
@@ -336,15 +643,12 @@ export function CloudflareTokenConnector({
               </div>
             )}
             <p>
-              Logga in via terminal på din server med{' '}
-              <code className="font-mono text-slate-900 bg-white border border-slate-200 px-1.5 py-0.5 rounded">
-                cloudflared tunnel login
-              </code>{' '}
-              — eller lägg till{' '}
-              <code className="font-mono text-slate-900">CLOUDFLARE_API_TOKEN</code> i serverns{' '}
-              <code className="font-mono text-slate-900">.env</code> (behörighet:{' '}
-              <em>Cloudflare Tunnel: Read</em> + <em>Account Settings: Read</em>) så listas alla
-              dina Cloudflare-tunnlar här för val med ett klick.
+              Lägg till <code className="font-mono text-slate-900">CLOUDFLARE_API_TOKEN</code> i
+              serverns <code className="font-mono text-slate-900">.env</code> (behörighet:{' '}
+              <em>Cloudflare Tunnel: Edit</em> + <em>Account Settings: Read</em>) så kan du{' '}
+              <strong>skapa, välja och peka om alla tunnlar och localhost-portar på distans</strong>{' '}
+              direkt i webbläsaren — utan att behöva sitta vid datorn där <code>cloudflared</code>{' '}
+              körs.
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <button

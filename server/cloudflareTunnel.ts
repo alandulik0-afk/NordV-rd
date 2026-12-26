@@ -1,10 +1,25 @@
 import type { Express, Request, Response } from 'express';
 import { spawn, spawnSync } from 'child_process';
 import type { ChildProcess } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
 const TOKEN_RE = /^[A-Za-z0-9._=-]{20,1024}$/;
+const CF_SESSION_COOKIE = 'cf_user_session';
+const CF_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CF_MAX_SESSIONS = 2000;
+
+interface CfUserSession {
+  token: string;
+  accountHint?: string;
+  expiresAt: number;
+}
+
+const cfGlobal = globalThis as typeof globalThis & {
+  __nordvardCfSessions?: Map<string, CfUserSession>;
+};
+const cfSessions = (cfGlobal.__nordvardCfSessions ??= new Map());
 
 interface SavedTunnelConfig {
   token: string;
@@ -221,7 +236,41 @@ export function registerCloudflareTunnelRoutes(
     startChild(initialCfg);
   }
 
-  const getCfApiToken = (): string => (process.env.CLOUDFLARE_API_TOKEN || '').trim();
+  const getSessionId = (req: Request): string | undefined => {
+    const val = (req as Request & { cookies?: Record<string, string> }).cookies?.[CF_SESSION_COOKIE];
+    return typeof val === 'string' && /^[a-f0-9]{64}$/.test(val) ? val : undefined;
+  };
+
+  const resolveCfAuth = (
+    req: Request
+  ): { token: string; authMode: 'user' | 'server_default' | 'none' } => {
+    const sid = getSessionId(req);
+    if (sid) {
+      const entry = cfSessions.get(sid);
+      if (entry && entry.expiresAt > Date.now()) {
+        return { token: entry.token, authMode: 'user' };
+      }
+      if (entry) cfSessions.delete(sid);
+    }
+    const envTok = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
+    if (envTok) return { token: envTok, authMode: 'server_default' };
+    return { token: '', authMode: 'none' };
+  };
+
+  const setCfSessionCookie = (req: Request, res: Response, sid: string) => {
+    const isHttps =
+      req.secure ||
+      req.headers['x-forwarded-proto'] === 'https' ||
+      (process.env.APP_URL || '').startsWith('https://');
+    res.cookie(CF_SESSION_COOKIE, sid, {
+      httpOnly: true,
+      sameSite: isHttps ? 'none' : 'lax',
+      secure: isHttps,
+      path: '/',
+      maxAge: CF_SESSION_TTL_MS,
+    });
+  };
+
   const hasCliCert = (): boolean => {
     try {
       const home = process.env.HOME || process.env.USERPROFILE || '';
@@ -232,17 +281,23 @@ export function registerCloudflareTunnelRoutes(
     }
   };
   const ID_RE = /^[a-fA-F0-9-]{16,64}$/;
+  const HOSTNAME_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
-  const cfFetch = async (urlPath: string): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
-    const token = getCfApiToken();
+  const cfFetchWithToken = async (
+    token: string,
+    urlPath: string,
+    init?: { method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; body?: unknown }
+  ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
       const res = await fetch(`https://api.cloudflare.com/client/v4${urlPath}`, {
+        method: init?.method || 'GET',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
         signal: controller.signal,
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -252,15 +307,140 @@ export function registerCloudflareTunnelRoutes(
     }
   };
 
-  app.get('/api/cloudflare-tunnel/account', async (_req: Request, res: Response) => {
+  const fetchAccountTunnels = async (token: string, envAccountId?: string) => {
+    let accounts: Array<{ id: string; name: string }> = [];
+    if (envAccountId && ID_RE.test(envAccountId)) {
+      const single = await cfFetchWithToken(token, `/accounts/${envAccountId}`).catch(() => null);
+      const singleName =
+        single?.ok && typeof (single.data.result as Record<string, unknown> | undefined)?.name === 'string'
+          ? String((single.data.result as Record<string, unknown>).name)
+          : 'Cloudflare-konto';
+      accounts = [{ id: envAccountId, name: singleName }];
+    } else {
+      const accRes = await cfFetchWithToken(token, '/accounts?per_page=20');
+      if (!accRes.ok) {
+        return { ok: false as const, status: accRes.status, accounts: [], tunnels: [] };
+      }
+      const list = Array.isArray(accRes.data.result) ? accRes.data.result : [];
+      accounts = list
+        .map((a) => {
+          const rec = a as Record<string, unknown>;
+          return {
+            id: typeof rec.id === 'string' ? rec.id : '',
+            name: typeof rec.name === 'string' ? rec.name : 'Cloudflare-konto',
+          };
+        })
+        .filter((a) => ID_RE.test(a.id));
+    }
+
+    const tunnels: Array<{
+      id: string;
+      accountId: string;
+      accountName: string;
+      name: string;
+      status: string;
+      connections: number;
+      createdAt: string | null;
+    }> = [];
+
+    for (const acc of accounts.slice(0, 5)) {
+      const tunRes = await cfFetchWithToken(
+        token,
+        `/accounts/${acc.id}/cfd_tunnel?is_deleted=false&per_page=50`
+      );
+      if (!tunRes.ok) continue;
+      const rows = Array.isArray(tunRes.data.result) ? tunRes.data.result : [];
+      for (const r of rows) {
+        const rec = r as Record<string, unknown>;
+        const id = typeof rec.id === 'string' ? rec.id : '';
+        if (!ID_RE.test(id)) continue;
+        const conns = Array.isArray(rec.connections) ? rec.connections.length : 0;
+        tunnels.push({
+          id,
+          accountId: acc.id,
+          accountName: acc.name,
+          name: typeof rec.name === 'string' ? rec.name : id,
+          status: typeof rec.status === 'string' ? rec.status : 'unknown',
+          connections: conns,
+          createdAt: typeof rec.created_at === 'string' ? rec.created_at : null,
+        });
+      }
+    }
+    return { ok: true as const, status: 200, accounts, tunnels };
+  };
+
+  // Per-user Cloudflare login (stores API token strictly server-side in HttpOnly session)
+  app.post('/api/cloudflare-tunnel/session/login', async (req: Request, res: Response) => {
+    const rawToken = typeof req.body?.apiToken === 'string' ? req.body.apiToken.trim() : '';
+    if (!TOKEN_RE.test(rawToken)) {
+      res.status(400).json({
+        error: 'Ogiltig Cloudflare API-token. Skapa en token i Cloudflare Dashboard → My Profile → API Tokens.',
+      });
+      return;
+    }
+
+    try {
+      const loaded = await fetchAccountTunnels(rawToken);
+      if (!loaded.ok) {
+        res.status(401).json({
+          error:
+            'Inloggning misslyckades. Kontrollera att din Cloudflare API-token har behörighet Cloudflare Tunnel: Edit (eller Read) och Account Settings: Read.',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      for (const [k, v] of cfSessions.entries()) {
+        if (v.expiresAt <= now) cfSessions.delete(k);
+      }
+      while (cfSessions.size >= CF_MAX_SESSIONS) {
+        const oldest = cfSessions.keys().next().value;
+        if (!oldest) break;
+        cfSessions.delete(oldest);
+      }
+
+      const sid = crypto.randomBytes(32).toString('hex');
+      cfSessions.set(sid, {
+        token: rawToken,
+        accountHint: loaded.accounts[0]?.name,
+        expiresAt: now + CF_SESSION_TTL_MS,
+      });
+      setCfSessionCookie(req, res, sid);
+      onEvent?.('cloudflare_user_login', `Cloudflare-session skapad (${loaded.accounts[0]?.name || 'konto'})`);
+
+      res.json({
+        ok: true,
+        connected: true,
+        authMode: 'user',
+        cliLoggedIn: hasCliCert(),
+        cloudflaredInstalled,
+        accounts: loaded.accounts,
+        tunnels: loaded.tunnels,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Kunde inte logga in mot Cloudflare.',
+      });
+    }
+  });
+
+  app.post('/api/cloudflare-tunnel/session/logout', (req: Request, res: Response) => {
+    const sid = getSessionId(req);
+    if (sid) cfSessions.delete(sid);
+    res.clearCookie(CF_SESSION_COOKIE, { path: '/' });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/cloudflare-tunnel/account', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const apiToken = getCfApiToken();
+    const { token: apiToken, authMode } = resolveCfAuth(req);
     const cliLoggedIn = hasCliCert();
 
     if (!apiToken) {
       res.json({
         connected: false,
         authConfigured: false,
+        authMode: 'none',
         cliLoggedIn,
         cloudflaredInstalled,
         accounts: [],
@@ -270,80 +450,38 @@ export function registerCloudflareTunnelRoutes(
     }
 
     try {
-      const envAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-      let accounts: Array<{ id: string; name: string }> = [];
-
-      if (envAccountId && ID_RE.test(envAccountId)) {
-        accounts = [{ id: envAccountId, name: 'Konfigurerat Cloudflare-konto' }];
-      } else {
-        const accRes = await cfFetch('/accounts?per_page=20');
-        if (!accRes.ok) {
-          res.status(accRes.status === 401 || accRes.status === 403 ? 401 : 502).json({
-            connected: false,
-            authConfigured: true,
-            cliLoggedIn,
-            cloudflaredInstalled,
-            error: 'Kunde inte logga in mot Cloudflare API. Kontrollera CLOUDFLARE_API_TOKEN i serverns miljövariabler.',
-            accounts: [],
-            tunnels: [],
-          });
-          return;
-        }
-        const list = Array.isArray(accRes.data.result) ? accRes.data.result : [];
-        accounts = list
-          .map((a) => {
-            const rec = a as Record<string, unknown>;
-            return {
-              id: typeof rec.id === 'string' ? rec.id : '',
-              name: typeof rec.name === 'string' ? rec.name : 'Cloudflare-konto',
-            };
-          })
-          .filter((a) => ID_RE.test(a.id));
-      }
-
-      const tunnels: Array<{
-        id: string;
-        accountId: string;
-        accountName: string;
-        name: string;
-        status: string;
-        connections: number;
-        createdAt: string | null;
-      }> = [];
-
-      for (const acc of accounts.slice(0, 5)) {
-        const tunRes = await cfFetch(`/accounts/${acc.id}/cfd_tunnel?is_deleted=false&per_page=50`);
-        if (!tunRes.ok) continue;
-        const rows = Array.isArray(tunRes.data.result) ? tunRes.data.result : [];
-        for (const r of rows) {
-          const rec = r as Record<string, unknown>;
-          const id = typeof rec.id === 'string' ? rec.id : '';
-          if (!ID_RE.test(id)) continue;
-          const conns = Array.isArray(rec.connections) ? rec.connections.length : 0;
-          tunnels.push({
-            id,
-            accountId: acc.id,
-            accountName: acc.name,
-            name: typeof rec.name === 'string' ? rec.name : id,
-            status: typeof rec.status === 'string' ? rec.status : 'unknown',
-            connections: conns,
-            createdAt: typeof rec.created_at === 'string' ? rec.created_at : null,
-          });
-        }
+      const envAccountId =
+        authMode === 'server_default' ? (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() : undefined;
+      const loaded = await fetchAccountTunnels(apiToken, envAccountId);
+      if (!loaded.ok) {
+        res.status(loaded.status === 401 || loaded.status === 403 ? 401 : 502).json({
+          connected: false,
+          authConfigured: true,
+          authMode,
+          cliLoggedIn,
+          cloudflaredInstalled,
+          error:
+            'Kunde inte logga in mot Cloudflare API. Logga in med en ny token eller kontrollera behörigheter.',
+          accounts: [],
+          tunnels: [],
+        });
+        return;
       }
 
       res.json({
         connected: true,
         authConfigured: true,
+        authMode,
         cliLoggedIn,
         cloudflaredInstalled,
-        accounts,
-        tunnels,
+        accounts: loaded.accounts,
+        tunnels: loaded.tunnels,
       });
     } catch (err) {
       res.status(502).json({
         connected: false,
         authConfigured: true,
+        authMode,
         cliLoggedIn,
         cloudflaredInstalled,
         error: err instanceof Error ? err.message : 'Kunde inte hämta tunnlar från Cloudflare.',
@@ -354,10 +492,10 @@ export function registerCloudflareTunnelRoutes(
   });
 
   app.post('/api/cloudflare-tunnel/select', async (req: Request, res: Response) => {
-    const apiToken = getCfApiToken();
+    const { token: apiToken } = resolveCfAuth(req);
     if (!apiToken) {
-      res.status(503).json({
-        error: 'CLOUDFLARE_API_TOKEN saknas på servern. Lägg till den i .env eller Settings > Secrets.',
+      res.status(401).json({
+        error: 'Logga in med ditt Cloudflare-konto först för att välja tunnel.',
       });
       return;
     }
@@ -375,12 +513,15 @@ export function registerCloudflareTunnelRoutes(
     }
 
     try {
-      const tokRes = await cfFetch(`/accounts/${accountId}/cfd_tunnel/${tunnelId}/token`);
+      const tokRes = await cfFetchWithToken(
+        apiToken,
+        `/accounts/${accountId}/cfd_tunnel/${tunnelId}/token`
+      );
       const fetchedToken = typeof tokRes.data.result === 'string' ? tokRes.data.result.trim() : '';
       if (!tokRes.ok || !TOKEN_RE.test(fetchedToken)) {
         res.status(502).json({
           error:
-            'Kunde inte hämta tunnelns token från Cloudflare. Kontrollera att CLOUDFLARE_API_TOKEN har behörighet Cloudflare Tunnel: Read.',
+            'Kunde inte hämta tunnelns token från Cloudflare. Kontrollera att din token har behörighet Cloudflare Tunnel: Read/Edit.',
         });
         return;
       }
@@ -406,6 +547,218 @@ export function registerCloudflareTunnelRoutes(
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Kunde inte koppla vald tunnel.',
+      });
+    }
+  });
+
+  // ── Remote Tunnel Management (no access to cloudflared computer needed) ───
+  app.post('/api/cloudflare-tunnel/create', async (req: Request, res: Response) => {
+    const { token: apiToken } = resolveCfAuth(req);
+    if (!apiToken) {
+      res.status(401).json({
+        error: 'Logga in med ditt Cloudflare-konto först.',
+      });
+      return;
+    }
+    const accountId = typeof req.body?.accountId === 'string' ? req.body.accountId.trim() : '';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const cleanName = rawName.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 50);
+
+    if (!ID_RE.test(accountId)) {
+      res.status(400).json({ error: 'Ogiltigt Cloudflare konto-ID.' });
+      return;
+    }
+    if (!cleanName || cleanName.length < 2) {
+      res.status(400).json({ error: 'Ange ett tunnelnamn (minst 2 tecken, t.ex. nordvard-hemma).' });
+      return;
+    }
+
+    try {
+      const created = await cfFetchWithToken(apiToken, `/accounts/${accountId}/cfd_tunnel`, {
+        method: 'POST',
+        body: { name: cleanName, config_src: 'cloudflare' },
+      });
+      if (!created.ok) {
+        res.status(502).json({
+          error:
+            'Kunde inte skapa tunneln. Kontrollera att din Cloudflare-token har behörighet Cloudflare Tunnel: Edit.',
+        });
+        return;
+      }
+      const r = (created.data.result || {}) as Record<string, unknown>;
+      onEvent?.('cloudflare_tunnel_created', `Skapade fjärrtunnel "${cleanName}"`);
+      res.status(201).json({
+        ok: true,
+        tunnel: {
+          id: typeof r.id === 'string' ? r.id : '',
+          accountId,
+          name: typeof r.name === 'string' ? r.name : cleanName,
+          status: typeof r.status === 'string' ? r.status : 'inactive',
+          connections: 0,
+          createdAt: typeof r.created_at === 'string' ? r.created_at : new Date().toISOString(),
+        },
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Kunde inte skapa Cloudflare-tunnel.',
+      });
+    }
+  });
+
+  app.get('/api/cloudflare-tunnel/ingress', async (req: Request, res: Response) => {
+    const { token: apiToken } = resolveCfAuth(req);
+    if (!apiToken) {
+      res.status(401).json({ error: 'Logga in med ditt Cloudflare-konto först.' });
+      return;
+    }
+    const accountId = typeof req.query.accountId === 'string' ? req.query.accountId.trim() : '';
+    const tunnelId = typeof req.query.tunnelId === 'string' ? req.query.tunnelId.trim() : '';
+    if (!ID_RE.test(accountId) || !ID_RE.test(tunnelId)) {
+      res.status(400).json({ error: 'Ogiltigt konto- eller tunnel-ID.' });
+      return;
+    }
+
+    try {
+      const cfgRes = await cfFetchWithToken(
+        apiToken,
+        `/accounts/${accountId}/cfd_tunnel/${tunnelId}/configurations`
+      );
+      if (!cfgRes.ok) {
+        res.status(502).json({
+          error: 'Kunde inte läsa fjärrtunnelns konfiguration från Cloudflare.',
+        });
+        return;
+      }
+      const result = (cfgRes.data.result || {}) as Record<string, unknown>;
+      const config = (result.config || {}) as Record<string, unknown>;
+      const ingress = Array.isArray(config.ingress) ? config.ingress : [];
+      const rules = ingress
+        .map((item) => item as Record<string, unknown>)
+        .filter((item) => typeof item.hostname === 'string' && typeof item.service === 'string')
+        .map((item) => ({
+          hostname: String(item.hostname),
+          service: String(item.service),
+        }));
+      res.json({ rules });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Kunde inte hämta hostname-regler.',
+      });
+    }
+  });
+
+  app.post('/api/cloudflare-tunnel/ingress', async (req: Request, res: Response) => {
+    const { token: apiToken } = resolveCfAuth(req);
+    if (!apiToken) {
+      res.status(401).json({ error: 'Logga in med ditt Cloudflare-konto först.' });
+      return;
+    }
+    const accountId = typeof req.body?.accountId === 'string' ? req.body.accountId.trim() : '';
+    const tunnelId = typeof req.body?.tunnelId === 'string' ? req.body.tunnelId.trim() : '';
+    const hostname =
+      typeof req.body?.hostname === 'string' ? req.body.hostname.trim().toLowerCase() : '';
+    const port = parsePort(req.body?.port ?? 3000);
+    const protocol = req.body?.protocol === 'https' ? 'https' : 'http';
+
+    if (!ID_RE.test(accountId) || !ID_RE.test(tunnelId)) {
+      res.status(400).json({ error: 'Ogiltigt konto- eller tunnel-ID.' });
+      return;
+    }
+    if (!HOSTNAME_RE.test(hostname)) {
+      res.status(400).json({ error: 'Ange en giltig publik domän (t.ex. app.dindoman.se).' });
+      return;
+    }
+    if (port === null) {
+      res.status(400).json({ error: 'Ange en giltig localhost-port (1–65535).' });
+      return;
+    }
+
+    const service = `${protocol}://localhost:${port}`;
+    try {
+      const existingRes = await cfFetchWithToken(
+        apiToken,
+        `/accounts/${accountId}/cfd_tunnel/${tunnelId}/configurations`
+      );
+      const result = existingRes.ok
+        ? ((existingRes.data.result || {}) as Record<string, unknown>)
+        : {};
+      const currentCfg = (result.config || {}) as Record<string, unknown>;
+      const currentIngress = Array.isArray(currentCfg.ingress) ? currentCfg.ingress : [];
+
+      const kept = currentIngress
+        .map((item) => item as Record<string, unknown>)
+        .filter((item) => typeof item.hostname === 'string' && item.hostname !== hostname)
+        .map((item) => ({
+          hostname: String(item.hostname),
+          service: String(item.service || 'http_status:404'),
+        }));
+
+      const nextIngress = [
+        { hostname, service },
+        ...kept,
+        { service: 'http_status:404' },
+      ];
+
+      const putRes = await cfFetchWithToken(
+        apiToken,
+        `/accounts/${accountId}/cfd_tunnel/${tunnelId}/configurations`,
+        {
+          method: 'PUT',
+          body: { config: { ingress: nextIngress } },
+        }
+      );
+
+      if (!putRes.ok) {
+        res.status(502).json({
+          error:
+            'Kunde inte uppdatera fjärrtunnelns domän/port. Kontrollera att din Cloudflare-token har behörighet Cloudflare Tunnel: Edit.',
+        });
+        return;
+      }
+
+      onEvent?.('cloudflare_ingress_updated', `${hostname} → ${service}`);
+      res.json({
+        ok: true,
+        message: `${hostname} pekar nu fjärrstyrt mot ${service}!`,
+        rules: nextIngress.filter((r) => 'hostname' in r),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Kunde inte uppdatera fjärrtunneln.',
+      });
+    }
+  });
+
+  app.delete('/api/cloudflare-tunnel/remote', async (req: Request, res: Response) => {
+    const { token: apiToken } = resolveCfAuth(req);
+    if (!apiToken) {
+      res.status(401).json({ error: 'Logga in med ditt Cloudflare-konto först.' });
+      return;
+    }
+    const accountId = typeof req.body?.accountId === 'string' ? req.body.accountId.trim() : '';
+    const tunnelId = typeof req.body?.tunnelId === 'string' ? req.body.tunnelId.trim() : '';
+    if (!ID_RE.test(accountId) || !ID_RE.test(tunnelId)) {
+      res.status(400).json({ error: 'Ogiltigt konto- eller tunnel-ID.' });
+      return;
+    }
+
+    try {
+      const delRes = await cfFetchWithToken(
+        apiToken,
+        `/accounts/${accountId}/cfd_tunnel/${tunnelId}`,
+        { method: 'DELETE' }
+      );
+      if (!delRes.ok) {
+        res.status(502).json({
+          error: 'Kunde inte ta bort tunneln. Koppla först bort aktiva anslutningar eller kontrollera token-behörighet.',
+        });
+        return;
+      }
+      onEvent?.('cloudflare_tunnel_deleted', `Tog bort fjärrtunnel ${tunnelId}`);
+      res.json({ ok: true, deleted: tunnelId });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Kunde inte ta bort tunneln.',
       });
     }
   });

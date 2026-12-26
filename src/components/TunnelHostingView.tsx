@@ -31,6 +31,7 @@ import type {
 } from '../types';
 import { ServerSqliteTab } from './ServerSqliteTab';
 import { CloudflareTokenConnector } from './CloudflareTokenConnector';
+import { ServiceStartCommands } from './ServiceStartCommands';
 
 export type HostingSubTab = 'always-on' | 'tunnels' | 'vpn' | 'server';
 
@@ -1070,6 +1071,8 @@ GITHUB_CLIENT_SECRET=""`;
             onNotify={onNotify}
             onPortChange={(p) => setLocalPort(p)}
           />
+
+          <ServiceStartCommands port={localPort} onNotify={onNotify} />
 
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
