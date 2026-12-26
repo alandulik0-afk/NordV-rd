@@ -1,0 +1,18 @@
+services:
+  nordvard:
+    build: ..
+    container_name: nordvard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+      - CLOUDFLARE_TUNNEL_PORT=${CLOUDFLARE_TUNNEL_PORT:-3000}
+      - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:-}
+      - CLOUDFLARE_ACCOUNT_ID=${CLOUDFLARE_ACCOUNT_ID:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - VIDEO_API_KEY=${VIDEO_API_KEY:-}
+    volumes:
+      - ../data:/app/data

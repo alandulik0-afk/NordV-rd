@@ -29,12 +29,16 @@ interface SavedTunnelConfig {
 
 export interface CloudflareTunnelStatus {
   configured: boolean;
+  source: 'env' | 'saved' | 'none';
   tokenHint: string | null;
   port: number;
   cloudflaredInstalled: boolean;
+  autoRestart: boolean;
   running: boolean;
+  paused: boolean;
   pid: number | null;
   startedAt: string | null;
+  uptimeSec: number;
   restartCount: number;
   lastError: string | null;
   recentLogs: string[];
@@ -46,17 +50,26 @@ function isSafeResolvedPath(baseDir: string, targetPath: string): boolean {
   return resolved.startsWith(baseDir + path.sep);
 }
 
-function checkCloudflaredInstalled(): boolean {
-  try {
-    const probe = spawnSync('cloudflared', ['--version'], {
-      shell: false,
-      stdio: 'ignore',
-      timeout: 3000,
-    });
-    return probe.status === 0;
-  } catch {
-    return false;
+function resolveCloudflaredBin(): string | null {
+  const candidates: string[] = [];
+  const envBin = (process.env.CLOUDFLARED_BIN || '').trim();
+  if (envBin) candidates.push(envBin);
+  candidates.push(path.resolve(process.cwd(), 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'));
+  candidates.push('cloudflared');
+
+  for (const bin of candidates) {
+    try {
+      const probe = spawnSync(bin, ['--version'], {
+        shell: false,
+        stdio: 'ignore',
+        timeout: 3000,
+      });
+      if (probe.status === 0) return bin;
+    } catch {
+      // try next candidate
+    }
   }
+  return null;
 }
 
 function parsePort(raw: unknown): number | null {
@@ -76,11 +89,13 @@ export function registerCloudflareTunnelRoutes(
   onEvent?: (type: string, detail: string) => void
 ): { stop: () => void } {
   const configFile = path.resolve(dataDir, 'cloudflared.json');
-  const cloudflaredInstalled = checkCloudflaredInstalled();
+  const cloudflaredBin = resolveCloudflaredBin();
+  const cloudflaredInstalled = Boolean(cloudflaredBin);
 
   let child: ChildProcess | null = null;
   let running = false;
   let startedAt: string | null = null;
+  let startedAtMs = 0;
   let lastError: string | null = null;
   let restartCount = 0;
   let manualStop = false;
@@ -109,6 +124,22 @@ export function registerCloudflareTunnelRoutes(
     } catch {
       return null;
     }
+  };
+
+  const readActiveConfig = (): (SavedTunnelConfig & { source: 'env' | 'saved' }) | null => {
+    const saved = readConfig();
+    if (saved) return { ...saved, source: 'saved' };
+    const envTok = (process.env.CLOUDFLARE_TUNNEL_TOKEN || '').trim();
+    if (envTok && TOKEN_RE.test(envTok)) {
+      const envPort = parsePort(process.env.CLOUDFLARE_TUNNEL_PORT || process.env.PORT || 3000) ?? 3000;
+      return {
+        token: envTok,
+        port: envPort,
+        updatedAt: new Date().toISOString(),
+        source: 'env',
+      };
+    }
+    return null;
   };
 
   const writeConfig = (cfg: SavedTunnelConfig): void => {
@@ -151,10 +182,11 @@ export function registerCloudflareTunnelRoutes(
     child = null;
     running = false;
     startedAt = null;
+    startedAtMs = 0;
   };
 
   const startChild = (cfg: SavedTunnelConfig) => {
-    if (!cloudflaredInstalled) {
+    if (!cloudflaredBin) {
       running = false;
       lastError = null;
       return false;
@@ -167,7 +199,7 @@ export function registerCloudflareTunnelRoutes(
     try {
       // Always spawn with shell: false and validated args (no command injection)
       const proc = spawn(
-        'cloudflared',
+        cloudflaredBin,
         ['tunnel', '--no-autoupdate', 'run', '--token', cfg.token],
         {
           shell: false,
@@ -176,7 +208,8 @@ export function registerCloudflareTunnelRoutes(
       );
       child = proc;
       running = true;
-      startedAt = new Date().toISOString();
+      startedAtMs = Date.now();
+      startedAt = new Date(startedAtMs).toISOString();
       onEvent?.('cloudflare_tunnel_start', `Cloudflare Tunnel startad för localhost:${cfg.port}`);
 
       proc.stdout?.on('data', (chunk: Buffer) => {
@@ -187,18 +220,22 @@ export function registerCloudflareTunnelRoutes(
       });
       proc.on('error', (err) => {
         running = false;
+        startedAtMs = 0;
         lastError = maskToken(err.message, cfg.token);
         onEvent?.('cloudflare_tunnel_error', lastError.slice(0, 200));
       });
       proc.on('exit', (code) => {
         running = false;
+        startedAtMs = 0;
         child = null;
-        if (!manualStop && restartCount < 10) {
+        if (!manualStop) {
           restartCount += 1;
-          const delayMs = Math.min(30_000, 2000 * restartCount);
-          lastError = `Tunneln stoppade (kod ${code ?? 'okänd'}). Startar om automatiskt om ${Math.round(delayMs / 1000)}s...`;
+          // Continuous 24/7 auto-restart with exponential backoff capped at 60s
+          const delayMs = Math.min(60_000, Math.round(2000 * Math.pow(1.4, Math.min(restartCount - 1, 10))));
+          lastError = `cloudflared stoppade (kod ${code ?? 'okänd'}). Startar om automatiskt om ${Math.round(delayMs / 1000)}s...`;
           restartTimer = setTimeout(() => {
-            const latest = readConfig();
+            restartTimer = null;
+            const latest = readActiveConfig();
             if (latest && !manualStop) startChild(latest);
           }, delayMs);
           if (typeof restartTimer.unref === 'function') restartTimer.unref();
@@ -207,21 +244,26 @@ export function registerCloudflareTunnelRoutes(
       return true;
     } catch (err) {
       running = false;
+      startedAtMs = 0;
       lastError = err instanceof Error ? err.message : 'Kunde inte starta cloudflared.';
       return false;
     }
   };
 
   const getStatus = (): CloudflareTunnelStatus => {
-    const cfg = readConfig();
+    const cfg = readActiveConfig();
     return {
       configured: Boolean(cfg),
+      source: cfg?.source ?? 'none',
       tokenHint: cfg ? `••••${cfg.token.slice(-4)}` : null,
       port: cfg?.port ?? 3000,
       cloudflaredInstalled,
+      autoRestart: true,
       running,
+      paused: Boolean(cfg && manualStop && !running),
       pid: child?.pid ?? null,
       startedAt,
+      uptimeSec: running && startedAtMs > 0 ? Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)) : 0,
       restartCount,
       lastError,
       recentLogs,
@@ -229,11 +271,21 @@ export function registerCloudflareTunnelRoutes(
     };
   };
 
-  // Auto-reconnect on server boot if a token was previously saved and cloudflared exists
-  const initialCfg = readConfig();
-  if (initialCfg && cloudflaredInstalled) {
+  // Auto-reconnect on server boot if a token is saved or provided via CLOUDFLARE_TUNNEL_TOKEN
+  const initialCfg = readActiveConfig();
+  if (initialCfg && cloudflaredBin) {
     startChild(initialCfg);
   }
+
+  // 24/7 watchdog: periodically ensures cloudflared stays running unless manually paused
+  const watchdog = setInterval(() => {
+    if (manualStop || running || restartTimer || !cloudflaredBin) return;
+    const latest = readActiveConfig();
+    if (latest) {
+      startChild(latest);
+    }
+  }, 30_000);
+  if (typeof watchdog.unref === 'function') watchdog.unref();
 
   const getSessionId = (req: Request): string | undefined => {
     const val = (req as Request & { cookies?: Record<string, string> }).cookies?.[CF_SESSION_COOKIE];
@@ -848,6 +900,30 @@ export function registerCloudflareTunnelRoutes(
     });
   });
 
+  app.post('/api/cloudflare-tunnel/start', (_req: Request, res: Response) => {
+    const cfg = readActiveConfig();
+    if (!cfg) {
+      res.status(400).json({ error: 'Ingen tunneltoken sparad ännu.' });
+      return;
+    }
+    restartCount = 0;
+    const started = startChild(cfg);
+    res.status(200).json({
+      ok: true,
+      started,
+      message: started
+        ? 'cloudflared startades och övervakas nu 24/7 med automatisk omstart.'
+        : 'cloudflared finns inte i den här servermiljön ännu. Deploya med Dockerfile eller installera cloudflared för automatisk 24/7-drift.',
+      status: getStatus(),
+    });
+  });
+
+  app.post('/api/cloudflare-tunnel/stop', (_req: Request, res: Response) => {
+    stopChild();
+    onEvent?.('cloudflare_tunnel_paused', 'cloudflared pausad manuellt');
+    res.json({ ok: true, status: getStatus() });
+  });
+
   app.post('/api/cloudflare-tunnel/disconnect', (_req: Request, res: Response) => {
     stopChild();
     deleteConfig();
@@ -870,7 +946,11 @@ export function registerCloudflareTunnelRoutes(
         'if "%CLOUDFLARE_TUNNEL_TOKEN%"=="" (',
         '  set /p CLOUDFLARE_TUNNEL_TOKEN=Klistra in din Cloudflare tunneltoken: ',
         ')',
+        ':loop',
         'cloudflared tunnel --no-autoupdate run --token "%CLOUDFLARE_TUNNEL_TOKEN%"',
+        'echo Tunneln stoppade. Startar om om 5 sekunder...',
+        'timeout /t 5 /nobreak >nul',
+        'goto loop',
         '',
       ].join('\r\n');
       res.setHeader('Content-Type', 'application/x-bat; charset=utf-8');
@@ -882,7 +962,7 @@ export function registerCloudflareTunnelRoutes(
     const sh = [
       '#!/usr/bin/env bash',
       'set -euo pipefail',
-      `# Kopplar Cloudflare Tunnel mot http://localhost:${portParam}`,
+      `# Håller Cloudflare Tunnel igång 24/7 mot http://localhost:${portParam}`,
       `PORT="${portParam}"`,
       'if ! command -v cloudflared >/dev/null 2>&1; then',
       '  echo "Installera cloudflared först: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"',
@@ -892,8 +972,12 @@ export function registerCloudflareTunnelRoutes(
       '  read -rsp "Klistra in din Cloudflare tunneltoken: " CLOUDFLARE_TUNNEL_TOKEN',
       '  echo ""',
       'fi',
-      'echo "Startar 24/7 tunnel (se till att Public Hostname pekar på http://localhost:${PORT})..."',
-      'exec cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN"',
+      'echo "Startar 24/7 watchdog (se till att Public Hostname pekar på http://localhost:${PORT})..."',
+      'while true; do',
+      '  cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" || true',
+      '  echo "cloudflared stoppade — startar om om 5s..."',
+      '  sleep 5',
+      'done',
       '',
     ].join('\n');
     res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
@@ -901,5 +985,10 @@ export function registerCloudflareTunnelRoutes(
     res.send(sh);
   });
 
-  return { stop: stopChild };
+  return {
+    stop: () => {
+      clearInterval(watchdog);
+      stopChild();
+    },
+  };
 }

@@ -17,12 +17,16 @@ import {
 
 interface TunnelTokenStatus {
   configured: boolean;
+  source?: 'env' | 'saved' | 'none';
   tokenHint: string | null;
   port: number;
   cloudflaredInstalled: boolean;
+  autoRestart?: boolean;
   running: boolean;
+  paused?: boolean;
   pid: number | null;
   startedAt: string | null;
+  uptimeSec?: number;
   restartCount: number;
   lastError: string | null;
   recentLogs: string[];
@@ -79,6 +83,7 @@ export function CloudflareTokenConnector({
   const [port, setPort] = useState('3000');
   const [showToken, setShowToken] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [controlling, setControlling] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -331,6 +336,39 @@ export function CloudflareTokenConnector({
     }
   };
 
+  const handleStartTunnel = async () => {
+    setControlling(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/start', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte starta cloudflared.');
+      if (data.status) setStatus(data.status);
+      onNotify(data.message || 'cloudflared startades.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte starta cloudflared.');
+    } finally {
+      setControlling(false);
+    }
+  };
+
+  const handleStopTunnel = async () => {
+    setControlling(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/cloudflare-tunnel/stop', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.status) {
+        setStatus(data.status);
+        onNotify('cloudflared pausades manuellt.');
+      }
+    } catch {
+      setError('Kunde inte pausa cloudflared.');
+    } finally {
+      setControlling(false);
+    }
+  };
+
   const handleDisconnect = async () => {
     setDisconnecting(true);
     setError(null);
@@ -378,34 +416,64 @@ export function CloudflareTokenConnector({
             {status?.running ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-                Aktiv lokalt (localhost:{status.port})
+                24/7-watchdog aktiv (localhost:{status.port}
+                {status.restartCount > 0 ? ` · omstart ${status.restartCount}` : ''})
+              </span>
+            ) : status?.paused ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                Pausad ({status.tokenHint}) · port {status.port}
               </span>
             ) : status?.configured ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">
-                Fjärrsparad ({status.tokenHint}) · port {status.port}
+                {status.source === 'env' ? 'Miljövariabel' : 'Fjärrsparad'} ({status.tokenHint}) ·
+                port {status.port}
               </span>
             ) : (
               <span className="text-xs text-slate-500">Redo</span>
             )}
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            Logga in med ditt eget Cloudflare-konto eller spara en tunneltoken direkt här — du
-            behöver ingen egen värdserver för att skapa, välja eller peka om tunnlar. Vill du hosta
-            en färdig tunnel utan Cloudflare? Använd inbyggda{' '}
-            <span className="font-mono text-xs text-slate-800">/t/namn</span>-tunnlar nedan.
+            Här hanterar du dina Cloudflare-tunnlar (skapa, välja, peka domän/port) utan egen
+            server. För att själva tunneln ska bli <strong>Healthy / grön</strong> i Cloudflare
+            måste dock <span className="font-mono text-xs text-slate-800">cloudflared</span> köras
+            någonstans med tunnelns token — NordVärds inbyggda 24/7-watchdog håller den då igång
+            och startar om den automatiskt vid krasch.
           </p>
         </div>
 
         {status?.configured && (
-          <button
-            type="button"
-            disabled={disconnecting}
-            onClick={() => void handleDisconnect()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 bg-red-50 hover:bg-red-100 rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <Unplug className="w-3.5 h-3.5" />
-            {disconnecting ? 'Kopplar från...' : 'Koppla från'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {status.cloudflaredInstalled && (
+              status.running ? (
+                <button
+                  type="button"
+                  disabled={controlling}
+                  onClick={() => void handleStopTunnel()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  Pausa
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={controlling}
+                  onClick={() => void handleStartTunnel()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  Starta 24/7
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              disabled={disconnecting}
+              onClick={() => void handleDisconnect()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 bg-red-50 hover:bg-red-100 rounded-md cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              <Unplug className="w-3.5 h-3.5" />
+              {disconnecting ? 'Kopplar från...' : 'Koppla från'}
+            </button>
+          </div>
         )}
       </div>
 
@@ -556,7 +624,9 @@ export function CloudflareTokenConnector({
                               {tun.name}
                             </span>
                             <span className="text-[11px] text-slate-500">
-                              {tun.status} · {tun.connections} ansl.
+                              {isHealthy
+                                ? `Healthy · ${tun.connections} ansl.`
+                                : `${tun.status} (kräver cloudflared) · ${tun.connections} ansl.`}
                             </span>
                           </div>
                           <div className="text-[11px] font-mono text-slate-500 pl-4 truncate">
@@ -789,9 +859,12 @@ export function CloudflareTokenConnector({
         </div>
       )}
 
-      <details className="pt-2 border-t border-slate-100">
-        <summary className="cursor-pointer text-xs font-medium text-slate-600 hover:text-slate-900 select-none">
-          Valfritt: kör cloudflared lokalt (endast om du vill nå en tjänst på din egen dator)
+      <details
+        open={Boolean(status?.configured && !status?.running)}
+        className="pt-2 border-t border-slate-100"
+      >
+        <summary className="cursor-pointer text-xs font-medium text-slate-700 hover:text-slate-900 select-none">
+          Gör tunneln Online / Healthy i Cloudflare (startkommando för cloudflared)
         </summary>
         <div className="mt-4 space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -834,6 +907,14 @@ export function CloudflareTokenConnector({
             </div>
           </div>
 
+          <div className="bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5 text-xs text-slate-700">
+            <strong>Kör cloudflared automatiskt 24/7 på Render / Docker / VPS:</strong> deploya
+            med projektets färdiga <code className="font-mono">Dockerfile</code> (har{' '}
+            <code className="font-mono">cloudflared</code> förinstallerat) och sätt miljövariabeln{' '}
+            <code className="font-mono">CLOUDFLARE_TUNNEL_TOKEN</code> — då startas och hålls{' '}
+            <code className="font-mono">cloudflared</code> igång automatiskt dygnet runt efter
+            varje omstart och krasch.
+          </div>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <a
               href={`/api/cloudflare-tunnel/script?os=linux&port=${safePort}`}
@@ -841,7 +922,7 @@ export function CloudflareTokenConnector({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md"
             >
               <Download className="w-3.5 h-3.5" />
-              Ladda ner startskript (.sh)
+              Ladda ner 24/7-skript (.sh)
             </a>
             <a
               href={`/api/cloudflare-tunnel/script?os=win&port=${safePort}`}
