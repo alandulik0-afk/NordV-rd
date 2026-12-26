@@ -6,6 +6,7 @@ import dns from 'dns';
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import zlib from 'zlib';
 
 const VALID_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
 const DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -200,10 +201,15 @@ async function resolvePublicHost(
   };
 }
 
+const ALLOWED_PUBLIC_PORTS = new Set(['', '80', '443', '3000', '3001', '5000', '5173', '8000', '8080', '8443', '8888']);
+
 function parsePublicHttpUrl(rawUrl: unknown): URL | null {
   if (typeof rawUrl !== 'string') return null;
   let trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 400) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
   if (!/^https?:\/\//i.test(trimmed)) {
     trimmed = `https://${trimmed}`;
   }
@@ -215,8 +221,100 @@ function parsePublicHttpUrl(rawUrl: unknown): URL | null {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
   if (parsed.username || parsed.password) return null;
-  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
+  if (!ALLOWED_PUBLIC_PORTS.has(parsed.port)) return null;
   return parsed;
+}
+
+function decompressBody(payload: Buffer, contentEncoding: string): Buffer {
+  const enc = contentEncoding.toLowerCase().trim();
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return zlib.gunzipSync(payload);
+    if (enc === 'deflate') return zlib.inflateSync(payload);
+    if (enc === 'br') return zlib.brotliDecompressSync(payload);
+  } catch {
+    return payload;
+  }
+  return payload;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function rewriteHtmlForTunnel(
+  rawHtml: string,
+  effectiveUrl: URL,
+  slug: string,
+  privateKey?: string
+): string {
+  let html = rawHtml;
+  const origin = effectiveUrl.origin;
+  const baseHref = escapeHtmlAttr(`${origin}${effectiveUrl.pathname.endsWith('/') ? effectiveUrl.pathname : effectiveUrl.pathname.replace(/[^/]*$/, '') || '/'}`);
+  const tunnelPrefix = `/t/${slug}`;
+
+  // Strip existing <base> tags so assets resolve cleanly against the real final URL
+  html = html.replace(/<base\b[^>]*>/gi, '');
+
+  const rewriteSameOriginNav = (ref: string): string | null => {
+    const trimmed = ref.trim();
+    if (!trimmed || /^(#|data:|blob:|mailto:|tel:|javascript:)/i.test(trimmed)) {
+      return null;
+    }
+    try {
+      const abs = new URL(trimmed, effectiveUrl.toString());
+      if (abs.origin !== origin) return null;
+      if (privateKey) {
+        abs.searchParams.set('key', privateKey);
+      }
+      return `${tunnelPrefix}${abs.pathname}${abs.search}${abs.hash}`;
+    } catch {
+      return null;
+    }
+  };
+
+  html = html.replace(
+    /(<a\b[^>]*\bhref=)(["'])([^"']+)\2/gi,
+    (whole, prefix: string, quote: string, ref: string) => {
+      const next = rewriteSameOriginNav(ref);
+      return next ? `${prefix}${quote}${escapeHtmlAttr(next)}${quote}` : whole;
+    }
+  );
+
+  html = html.replace(
+    /(<form\b[^>]*\baction=)(["'])([^"']+)\2/gi,
+    (whole, prefix: string, quote: string, ref: string) => {
+      const next = rewriteSameOriginNav(ref);
+      return next ? `${prefix}${quote}${escapeHtmlAttr(next)}${quote}` : whole;
+    }
+  );
+
+  html = html.replace(
+    /(<link\b[^>]*\bhref=)(["'])([^"']+)\2/gi,
+    (whole, prefix: string, quote: string, ref: string) => {
+      const next = rewriteSameOriginNav(ref);
+      return next ? `${prefix}${quote}${escapeHtmlAttr(next)}${quote}` : whole;
+    }
+  );
+
+  html = html.replace(
+    /\b(src|poster)=(["'])([^"']+)\2/gi,
+    (whole, attr: string, quote: string, ref: string) => {
+      const next = rewriteSameOriginNav(ref);
+      return next ? `${attr}=${quote}${escapeHtmlAttr(next)}${quote}` : whole;
+    }
+  );
+
+  const baseTag = `<base href="${baseHref}" />`;
+  if (/<head\b[^>]*>/i.test(html)) {
+    html = html.replace(/<head\b[^>]*>/i, (match) => `${match}${baseTag}`);
+  } else {
+    html = `${baseTag}${html}`;
+  }
+  return html;
 }
 
 function safeTimingEqual(a: string, b: string): boolean {
@@ -966,48 +1064,18 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
     const prefix = `/t/${slug}`;
     const rawSuffix = req.path.startsWith(prefix) ? req.path.slice(prefix.length) : '';
     const joinedPath = `${baseParsed.pathname.replace(/\/$/, '')}${rawSuffix || '/'}`;
-    const upstreamUrl = new URL(joinedPath.startsWith('/') ? joinedPath : `/${joinedPath}`, baseParsed.origin);
+    let currentUrl = new URL(
+      joinedPath.startsWith('/') ? joinedPath : `/${joinedPath}`,
+      baseParsed.origin
+    );
     for (const [k, v] of Object.entries(req.query)) {
       if (k === 'key' && tunnel.isPrivate) continue;
       if (typeof v === 'string') {
-        upstreamUrl.searchParams.append(k, v);
+        currentUrl.searchParams.append(k, v);
       } else if (Array.isArray(v)) {
         for (const item of v) {
-          if (typeof item === 'string') upstreamUrl.searchParams.append(k, item);
+          if (typeof item === 'string') currentUrl.searchParams.append(k, item);
         }
-      }
-    }
-
-    let resolved: { address: string; family: 4 | 6 } | null;
-    try {
-      resolved = await resolvePublicHost(upstreamUrl.hostname);
-    } catch {
-      resolved = null;
-    }
-    if (!resolved) {
-      res
-        .status(502)
-        .type('html')
-        .send(
-          buildErrorPage(
-            502,
-            'Tunnelmål blockerat',
-            'Måldomänen kunde inte verifieras som en publik IP-adress.'
-          )
-        );
-      return;
-    }
-
-    const start = Date.now();
-    const outboundHeaders: Record<string, string> = {
-      'User-Agent': 'NordVard-Tunnel/1.0',
-      'X-Forwarded-Proto': req.protocol || 'https',
-    };
-    const safePassHeaders = ['accept', 'accept-language', 'content-type', 'if-none-match', 'if-modified-since'];
-    for (const headerName of safePassHeaders) {
-      const value = req.headers[headerName];
-      if (typeof value === 'string' && value.length <= 2048) {
-        outboundHeaders[headerName] = value;
       }
     }
 
@@ -1019,177 +1087,296 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
         bodyBuf = Buffer.from(req.body, 'utf8');
       } else if (Object.keys(req.body as Record<string, unknown>).length > 0) {
         bodyBuf = Buffer.from(JSON.stringify(req.body), 'utf8');
-        if (!outboundHeaders['content-type']) {
-          outboundHeaders['content-type'] = 'application/json';
-        }
       }
       if (bodyBuf && bodyBuf.length > MAX_PROXY_REQ_BYTES) {
         res.status(413).type('text/plain').send('Förfrågan är för stor (max 1 MB).');
         return;
       }
-      if (bodyBuf) {
-        outboundHeaders['content-length'] = String(bodyBuf.length);
-      }
     }
 
-    const transport = upstreamUrl.protocol === 'https:' ? https : http;
-    const reqOut = transport.request(
-      upstreamUrl,
-      {
-        method: req.method,
-        headers: outboundHeaders,
-        timeout: PROXY_TIMEOUT_MS,
-        lookup: (_hostname, _opts, cb) => {
-          cb(null, resolved.address, resolved.family);
-        },
-      },
-      (upstreamRes) => {
-        const status = upstreamRes.statusCode || 502;
-        const chunks: Buffer[] = [];
-        let total = 0;
-        let aborted = false;
+    const start = Date.now();
+    let currentMethod = req.method;
+    let currentBody = bodyBuf;
+    const MAX_TUNNEL_REDIRECTS = 5;
 
-        upstreamRes.on('data', (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > MAX_PROXY_RES_BYTES) {
-            aborted = true;
-            upstreamRes.destroy();
-            if (!res.headersSent) {
-              res
-                .status(502)
-                .type('html')
-                .send(
-                  buildErrorPage(
-                    502,
-                    'Svaret är för stort',
-                    'Tunnelmålet skickade mer än 4 MB data.'
-                  )
-                );
-            }
-            return;
-          }
-          chunks.push(chunk);
-        });
-
-        upstreamRes.on('end', () => {
-          if (aborted || res.headersSent) return;
-          const latencyMs = Math.max(1, Date.now() - start);
-          const payload = Buffer.concat(chunks);
-          const contentType = String(upstreamRes.headers['content-type'] || 'application/octet-stream');
-          const lowerCt = contentType.toLowerCase();
-
-          // Record tunnel traffic metrics
-          const nextState = readState();
-          const record = nextState.tunnels.find((t) => t.slug === slug);
-          if (record) {
-            record.requestCount = (record.requestCount || 0) + 1;
-            record.lastRequestAt = new Date().toISOString();
-            record.lastStatusCode = status;
-            record.lastLatencyMs = latencyMs;
-            record.lastError = status >= 500 ? `HTTP ${status}` : undefined;
-            try {
-              writeState(nextState);
-            } catch {
-              // Non-fatal counter write
-            }
-          }
-
-          res.status(status);
-          res.setHeader('Content-Type', contentType);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Referrer-Policy', 'no-referrer');
-          res.setHeader('X-NordVard-Tunnel', slug);
-
-          // Isolate proxied HTML in an opaque-origin sandbox so upstream scripts cannot access NordVärd
-          if (lowerCt.includes('text/html') || lowerCt.includes('application/xhtml+xml')) {
-            res.setHeader(
-              'Content-Security-Policy',
-              "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self';"
-            );
-          }
-
-          const cacheControl = upstreamRes.headers['cache-control'];
-          if (typeof cacheControl === 'string') {
-            res.setHeader('Cache-Control', cacheControl);
-          }
-          res.send(payload);
-        });
-
-        upstreamRes.on('error', () => {
-          if (!res.headersSent) {
-            res
-              .status(502)
-              .type('html')
-              .send(
-                buildErrorPage(
-                  502,
-                  'Kunde inte läsa svar',
-                  `Tunnelmålet på ${upstreamUrl.hostname} bröt anslutningen.`
-                )
-              );
-          }
-        });
-      }
-    );
-
-    reqOut.on('timeout', () => {
-      reqOut.destroy();
+    const recordTunnelStat = (statusCode: number, latencyMs: number, errorMsg?: string) => {
       const nextState = readState();
       const record = nextState.tunnels.find((t) => t.slug === slug);
       if (record) {
+        record.requestCount = (record.requestCount || 0) + 1;
         record.lastRequestAt = new Date().toISOString();
-        record.lastStatusCode = 504;
-        record.lastError = 'Tidsgränsen överskreds (15 s).';
+        record.lastStatusCode = statusCode;
+        record.lastLatencyMs = latencyMs;
+        record.lastError = errorMsg;
         try {
           writeState(nextState);
         } catch {
-          // Non-fatal
+          // Non-fatal counter write
         }
       }
-      if (!res.headersSent) {
-        res
-          .status(504)
-          .type('html')
-          .send(
-            buildErrorPage(
-              504,
-              'Tunneln svarade inte i tid',
-              `Målet (${upstreamUrl.hostname}) svarade inte inom 15 sekunder.`
-            )
-          );
-      }
-    });
+    };
 
-    reqOut.on('error', (err) => {
-      const nextState = readState();
-      const record = nextState.tunnels.find((t) => t.slug === slug);
-      if (record) {
-        record.lastRequestAt = new Date().toISOString();
-        record.lastStatusCode = 502;
-        record.lastError = err.message || 'Anslutningsfel.';
-        try {
-          writeState(nextState);
-        } catch {
-          // Non-fatal
-        }
+    for (let hop = 0; hop <= MAX_TUNNEL_REDIRECTS; hop += 1) {
+      let resolved: { address: string; family: 4 | 6 } | null;
+      try {
+        resolved = await resolvePublicHost(currentUrl.hostname);
+      } catch {
+        resolved = null;
       }
-      if (!res.headersSent) {
+      if (!resolved) {
+        recordTunnelStat(502, Math.max(1, Date.now() - start), 'Måldomänen blockerades.');
         res
           .status(502)
           .type('html')
           .send(
             buildErrorPage(
               502,
-              'Kunde inte nå tunnelmålet',
-              `Kunde inte ansluta till ${upstreamUrl.hostname}. Kontrollera att servern är igång.`
+              'Tunnelmål blockerat',
+              'Måldomänen kunde inte verifieras som en publik IP-adress.'
             )
           );
+        return;
       }
-    });
 
-    if (bodyBuf) {
-      reqOut.write(bodyBuf);
+      const outboundHeaders: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (compatible; NordVard-Tunnel/1.0; +https://nordvard.local)',
+        'Accept-Encoding': 'identity',
+        'X-Forwarded-Proto': req.protocol || 'https',
+      };
+      const safePassHeaders = [
+        'accept',
+        'accept-language',
+        'content-type',
+        'if-none-match',
+        'if-modified-since',
+      ];
+      for (const headerName of safePassHeaders) {
+        const value = req.headers[headerName];
+        if (typeof value === 'string' && value.length <= 2048) {
+          outboundHeaders[headerName] = value;
+        }
+      }
+      if (!outboundHeaders.accept) {
+        outboundHeaders.accept = 'text/html,application/xhtml+xml,application/json,*/*;q=0.8';
+      }
+      if (currentBody && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+        if (!outboundHeaders['content-type']) {
+          outboundHeaders['content-type'] = 'application/json';
+        }
+        outboundHeaders['content-length'] = String(currentBody.length);
+      } else {
+        delete outboundHeaders['content-length'];
+        delete outboundHeaders['content-type'];
+      }
+
+      const hopUrl = currentUrl;
+      const hopResult = await new Promise<
+        | {
+            kind: 'response';
+            status: number;
+            headers: http.IncomingHttpHeaders;
+            payload: Buffer;
+          }
+        | { kind: 'redirect'; location: string; status: number }
+        | { kind: 'error'; status: number; title: string; detail: string; log: string }
+      >((resolve) => {
+        const transport = hopUrl.protocol === 'https:' ? https : http;
+        const reqOut = transport.request(
+          hopUrl,
+          {
+            method: currentMethod,
+            headers: outboundHeaders,
+            timeout: PROXY_TIMEOUT_MS,
+            lookup: (_hostname, _opts, cb) => {
+              cb(null, resolved.address, resolved.family);
+            },
+          },
+          (upstreamRes) => {
+            const status = upstreamRes.statusCode || 502;
+            const loc = upstreamRes.headers.location;
+            if (
+              status >= 300 &&
+              status < 400 &&
+              typeof loc === 'string' &&
+              loc.trim() &&
+              hop < MAX_TUNNEL_REDIRECTS
+            ) {
+              upstreamRes.resume();
+              resolve({ kind: 'redirect', location: loc.trim(), status });
+              return;
+            }
+
+            const chunks: Buffer[] = [];
+            let total = 0;
+            let aborted = false;
+            upstreamRes.on('data', (chunk: Buffer) => {
+              total += chunk.length;
+              if (total > MAX_PROXY_RES_BYTES) {
+                aborted = true;
+                upstreamRes.destroy();
+                resolve({
+                  kind: 'error',
+                  status: 502,
+                  title: 'Svaret är för stort',
+                  detail: 'Tunnelmålet skickade mer än 4 MB data.',
+                  log: 'Svaret översteg 4 MB.',
+                });
+                return;
+              }
+              chunks.push(chunk);
+            });
+            upstreamRes.on('end', () => {
+              if (aborted) return;
+              resolve({
+                kind: 'response',
+                status,
+                headers: upstreamRes.headers,
+                payload: Buffer.concat(chunks),
+              });
+            });
+            upstreamRes.on('error', () => {
+              if (aborted) return;
+              resolve({
+                kind: 'error',
+                status: 502,
+                title: 'Kunde inte läsa svar',
+                detail: `Tunnelmålet på ${hopUrl.hostname} bröt anslutningen.`,
+                log: 'Anslutningen bröts.',
+              });
+            });
+          }
+        );
+
+        reqOut.on('timeout', () => {
+          reqOut.destroy();
+          resolve({
+            kind: 'error',
+            status: 504,
+            title: 'Tunneln svarade inte i tid',
+            detail: `Målet (${hopUrl.hostname}) svarade inte inom 15 sekunder.`,
+            log: 'Tidsgränsen överskreds (15 s).',
+          });
+        });
+
+        reqOut.on('error', (err) => {
+          resolve({
+            kind: 'error',
+            status: 502,
+            title: 'Kunde inte nå tunnelmålet',
+            detail: `Kunde inte ansluta till ${hopUrl.hostname}. Kontrollera att servern är igång.`,
+            log: err.message || 'Anslutningsfel.',
+          });
+        });
+
+        if (currentBody && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+          reqOut.write(currentBody);
+        }
+        reqOut.end();
+      });
+
+      if (hopResult.kind === 'redirect') {
+        let nextUrl: URL | null = null;
+        try {
+          const candidate = new URL(hopResult.location, hopUrl);
+          nextUrl = parsePublicHttpUrl(candidate.toString());
+        } catch {
+          nextUrl = null;
+        }
+        if (!nextUrl) {
+          recordTunnelStat(502, Math.max(1, Date.now() - start), 'Ogiltig omdirigering.');
+          res
+            .status(502)
+            .type('html')
+            .send(
+              buildErrorPage(
+                502,
+                'Ogiltig omdirigering',
+                'Tunnelmålet skickade en ogiltig eller osäker redirect-adress.'
+              )
+            );
+          return;
+        }
+        currentUrl = nextUrl;
+        if (
+          hopResult.status === 303 ||
+          ((hopResult.status === 301 || hopResult.status === 302) &&
+            currentMethod !== 'GET' &&
+            currentMethod !== 'HEAD')
+        ) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+        continue;
+      }
+
+      if (hopResult.kind === 'error') {
+        recordTunnelStat(hopResult.status, Math.max(1, Date.now() - start), hopResult.log);
+        res
+          .status(hopResult.status)
+          .type('html')
+          .send(buildErrorPage(hopResult.status, hopResult.title, hopResult.detail));
+        return;
+      }
+
+      const latencyMs = Math.max(1, Date.now() - start);
+      const encoding = String(hopResult.headers['content-encoding'] || '');
+      let payload = encoding ? decompressBody(hopResult.payload, encoding) : hopResult.payload;
+      const contentType = String(
+        hopResult.headers['content-type'] || 'application/octet-stream'
+      );
+      const lowerCt = contentType.toLowerCase();
+
+      recordTunnelStat(
+        hopResult.status,
+        latencyMs,
+        hopResult.status >= 500 ? `HTTP ${hopResult.status}` : undefined
+      );
+
+      res.status(hopResult.status);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-NordVard-Tunnel', slug);
+
+      // Isolate proxied HTML in an opaque-origin sandbox so upstream scripts cannot access NordVärd
+      if (lowerCt.includes('text/html') || lowerCt.includes('application/xhtml+xml')) {
+        const htmlStr = payload.toString('utf8');
+        const rewritten = rewriteHtmlForTunnel(
+          htmlStr,
+          hopUrl,
+          slug,
+          tunnel.isPrivate ? tunnel.accessKey : undefined
+        );
+        payload = Buffer.from(rewritten, 'utf8');
+        res.setHeader(
+          'Content-Security-Policy',
+          "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self';"
+        );
+      } else {
+        // Non-HTML assets (ES modules, CSS, fonts, images) need CORS when requested from sandboxed null origin
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      }
+
+      const cacheControl = hopResult.headers['cache-control'];
+      if (typeof cacheControl === 'string') {
+        res.setHeader('Cache-Control', cacheControl);
+      }
+      res.send(payload);
+      return;
     }
-    reqOut.end();
+
+    recordTunnelStat(508, Math.max(1, Date.now() - start), 'För många omdirigeringar.');
+    res
+      .status(502)
+      .type('html')
+      .send(
+        buildErrorPage(
+          502,
+          'För många omdirigeringar',
+          `Tunnelmålet på ${baseParsed.hostname} omdirigerade fler än ${MAX_TUNNEL_REDIRECTS} gånger.`
+        )
+      );
   });
 }
