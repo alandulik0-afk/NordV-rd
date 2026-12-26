@@ -67,6 +67,8 @@ export function CloudflareTokenConnector({
   const [creatingTunnel, setCreatingTunnel] = useState(false);
   const [editingTunnelId, setEditingTunnelId] = useState<string | null>(null);
   const [ingressHostname, setIngressHostname] = useState('');
+  const [ingressTargetMode, setIngressTargetMode] = useState<'url' | 'port'>('port');
+  const [ingressTargetUrl, setIngressTargetUrl] = useState('');
   const [ingressRules, setIngressRules] = useState<Array<{ hostname: string; service: string }>>([]);
   const [savingIngress, setSavingIngress] = useState(false);
   const [deletingTunnelId, setDeletingTunnelId] = useState<string | null>(null);
@@ -191,14 +193,28 @@ export function CloudflareTokenConnector({
   };
 
   const handleSaveIngress = async (tun: CfAccountTunnel) => {
-    const numPort = Number(port.trim());
-    if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
-      setError('Ange en giltig localhost-port (1–65535).');
-      return;
-    }
     if (!ingressHostname.trim()) {
       setError('Ange domän/subdomän (t.ex. app.dindoman.se).');
       return;
+    }
+    let payload: Record<string, unknown> = {
+      accountId: tun.accountId,
+      tunnelId: tun.id,
+      hostname: ingressHostname.trim(),
+    };
+    if (ingressTargetMode === 'url') {
+      if (!ingressTargetUrl.trim()) {
+        setError('Ange en publik mål-URL (t.ex. https://minsida.se).');
+        return;
+      }
+      payload = { ...payload, targetUrl: ingressTargetUrl.trim() };
+    } else {
+      const numPort = Number(port.trim());
+      if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
+        setError('Ange en giltig localhost-port (1–65535).');
+        return;
+      }
+      payload = { ...payload, port: numPort, protocol: 'http' };
     }
     setError(null);
     setSavingIngress(true);
@@ -206,21 +222,16 @@ export function CloudflareTokenConnector({
       const res = await fetch('/api/cloudflare-tunnel/ingress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accountId: tun.accountId,
-          tunnelId: tun.id,
-          hostname: ingressHostname.trim(),
-          port: numPort,
-          protocol: 'http',
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Kunde inte uppdatera domän/port.');
+      if (!res.ok) throw new Error(data.error || 'Kunde inte uppdatera domän/mål.');
       setIngressRules(Array.isArray(data.rules) ? data.rules : []);
       setIngressHostname('');
+      setIngressTargetUrl('');
       onNotify(data.message || 'Fjärrtunneln uppdaterades!');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Kunde inte uppdatera domän/port.');
+      setError(err instanceof Error ? err.message : 'Kunde inte uppdatera domän/mål.');
     } finally {
       setSavingIngress(false);
     }
@@ -362,25 +373,26 @@ export function CloudflareTokenConnector({
           <div className="flex items-center gap-2.5 flex-wrap">
             <Plug className="w-4 h-4 text-[#1D4ED8]" />
             <h3 className="font-display text-base font-semibold text-slate-900">
-              Koppla Cloudflare Tunnel med tunneltoken & localhost-port
+              Cloudflare Tunnel — fjärrstyrd utan egen värdserver
             </h3>
             {status?.running ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-                Ansluten (localhost:{status.port})
+                Aktiv lokalt (localhost:{status.port})
               </span>
             ) : status?.configured ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">
-                Token sparad ({status.tokenHint}) · port {status.port}
+                Fjärrsparad ({status.tokenHint}) · port {status.port}
               </span>
             ) : (
-              <span className="text-xs text-slate-500">Ej kopplad</span>
+              <span className="text-xs text-slate-500">Redo</span>
             )}
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            Klistra in din tunneltoken från Cloudflare Zero Trust och välj vilken lokal port som
-            ska exponeras. I Cloudflare ställer du in Public Hostname → Service:{' '}
-            <span className="font-mono text-xs text-slate-800">http://localhost:{safePort}</span>.
+            Logga in med ditt eget Cloudflare-konto eller spara en tunneltoken direkt här — du
+            behöver ingen egen värdserver för att skapa, välja eller peka om tunnlar. Vill du hosta
+            en färdig tunnel utan Cloudflare? Använd inbyggda{' '}
+            <span className="font-mono text-xs text-slate-800">/t/namn</span>-tunnlar nedan.
           </p>
         </div>
 
@@ -587,9 +599,34 @@ export function CloudflareTokenConnector({
 
                       {isEditing && (
                         <div className="px-4 py-3 bg-slate-50/70 space-y-2.5">
-                          <div className="text-[11px] font-medium text-slate-700">
-                            Fjärrstyr Public Hostname → http://localhost:{safePort} (ingen åtkomst
-                            till datorn krävs)
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-slate-700">
+                              Fjärrstyr Public Hostname (ingen egen värdserver krävs)
+                            </span>
+                            <div className="inline-flex rounded border border-slate-300 bg-white overflow-hidden text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => setIngressTargetMode('port')}
+                                className={`px-2 py-0.5 cursor-pointer ${
+                                  ingressTargetMode === 'port'
+                                    ? 'bg-[#1D4ED8] text-white'
+                                    : 'text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                Localhost-port
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setIngressTargetMode('url')}
+                                className={`px-2 py-0.5 cursor-pointer ${
+                                  ingressTargetMode === 'url'
+                                    ? 'bg-[#1D4ED8] text-white'
+                                    : 'text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                Publik URL
+                              </button>
+                            </div>
                           </div>
                           {ingressRules.length > 0 && (
                             <div className="space-y-1">
@@ -613,6 +650,15 @@ export function CloudflareTokenConnector({
                               placeholder="t.ex. app.dindoman.se"
                               className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-[#1D4ED8]"
                             />
+                            {ingressTargetMode === 'url' && (
+                              <input
+                                type="text"
+                                value={ingressTargetUrl}
+                                onChange={(e) => setIngressTargetUrl(e.target.value)}
+                                placeholder="https://minsida.se"
+                                className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-[#1D4ED8]"
+                              />
+                            )}
                             <button
                               type="button"
                               disabled={savingIngress}
@@ -624,7 +670,7 @@ export function CloudflareTokenConnector({
                               ) : (
                                 <Check className="w-3 h-3" />
                               )}
-                              Peka mot :{safePort}
+                              {ingressTargetMode === 'url' ? 'Peka mot URL' : `Peka mot :${safePort}`}
                             </button>
                           </div>
                         </div>
@@ -636,41 +682,36 @@ export function CloudflareTokenConnector({
             )}
           </div>
         ) : (
-          <div className="space-y-2.5 text-xs text-slate-600">
-            {accountState?.error && (
-              <div className="text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2">
-                {accountState.error}
+          <details className="text-xs text-slate-600">
+            <summary className="cursor-pointer font-medium text-slate-500 hover:text-slate-800 select-none">
+              Valfritt: standardkonto via .env (endast om du driftar egen server)
+            </summary>
+            <div className="mt-2.5 space-y-2.5">
+              {accountState?.error && (
+                <div className="text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2">
+                  {accountState.error}
+                </div>
+              )}
+              <p>
+                Du behöver ingen egen server för att logga in ovan med ditt eget konto. Driftar du
+                däremot en egen instans kan du lägga in{' '}
+                <code className="font-mono text-slate-900">CLOUDFLARE_API_TOKEN</code> i{' '}
+                <code className="font-mono text-slate-900">.env</code>.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyCmd('CLOUDFLARE_API_TOKEN=""\nCLOUDFLARE_ACCOUNT_ID=""', 'cf-env')
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
+                >
+                  {copiedId === 'cf-env' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  Kopiera .env-mall
+                </button>
               </div>
-            )}
-            <p>
-              Lägg till <code className="font-mono text-slate-900">CLOUDFLARE_API_TOKEN</code> i
-              serverns <code className="font-mono text-slate-900">.env</code> (behörighet:{' '}
-              <em>Cloudflare Tunnel: Edit</em> + <em>Account Settings: Read</em>) så kan du{' '}
-              <strong>skapa, välja och peka om alla tunnlar och localhost-portar på distans</strong>{' '}
-              direkt i webbläsaren — utan att behöva sitta vid datorn där <code>cloudflared</code>{' '}
-              körs.
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void copyCmd('cloudflared tunnel login', 'cf-login')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
-              >
-                {copiedId === 'cf-login' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                Kopiera login-kommando
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyCmd('CLOUDFLARE_API_TOKEN=""\nCLOUDFLARE_ACCOUNT_ID=""', 'cf-env')
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
-              >
-                {copiedId === 'cf-env' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                Kopiera .env-mall
-              </button>
             </div>
-          </div>
+          </details>
         )}
       </div>
 
@@ -748,65 +789,71 @@ export function CloudflareTokenConnector({
         </div>
       )}
 
-      {/* Copyable commands & downloadable scripts using configured localhost port */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-700">
-              Starta direkt med din token (localhost:{safePort})
-            </span>
-            <button
-              type="button"
-              onClick={() => void copyCmd(runCmd, 'cf-run')}
-              className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline cursor-pointer"
-            >
-              {copiedId === 'cf-run' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-              Kopiera
-            </button>
-          </div>
-          <code className="block text-[11px] font-mono bg-slate-900 text-slate-100 rounded-md p-2.5 break-all">
-            {runCmd}
-          </code>
-        </div>
+      <details className="pt-2 border-t border-slate-100">
+        <summary className="cursor-pointer text-xs font-medium text-slate-600 hover:text-slate-900 select-none">
+          Valfritt: kör cloudflared lokalt (endast om du vill nå en tjänst på din egen dator)
+        </summary>
+        <div className="mt-4 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Starta direkt med din token (localhost:{safePort})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyCmd(runCmd, 'cf-run')}
+                  className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline cursor-pointer"
+                >
+                  {copiedId === 'cf-run' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  Kopiera
+                </button>
+              </div>
+              <code className="block text-[11px] font-mono bg-slate-900 text-slate-100 rounded-md p-2.5 break-all">
+                {runCmd}
+              </code>
+            </div>
 
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-700">
-              Installera 24/7-tjänst (autostart efter omstart)
-            </span>
-            <button
-              type="button"
-              onClick={() => void copyCmd(serviceCmd, 'cf-svc')}
-              className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline cursor-pointer"
-            >
-              {copiedId === 'cf-svc' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-              Kopiera
-            </button>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Installera 24/7-tjänst (autostart efter omstart)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyCmd(serviceCmd, 'cf-svc')}
+                  className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline cursor-pointer"
+                >
+                  {copiedId === 'cf-svc' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  Kopiera
+                </button>
+              </div>
+              <code className="block text-[11px] font-mono bg-slate-900 text-slate-100 rounded-md p-2.5 break-all">
+                {serviceCmd}
+              </code>
+            </div>
           </div>
-          <code className="block text-[11px] font-mono bg-slate-900 text-slate-100 rounded-md p-2.5 break-all">
-            {serviceCmd}
-          </code>
-        </div>
-      </div>
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        <a
-          href={`/api/cloudflare-tunnel/script?os=linux&port=${safePort}`}
-          download="start-cloudflare-tunnel.sh"
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Ladda ner startskript (.sh)
-        </a>
-        <a
-          href={`/api/cloudflare-tunnel/script?os=win&port=${safePort}`}
-          download="start-cloudflare-tunnel.bat"
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Ladda ner för Windows (.bat)
-        </a>
-      </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <a
+              href={`/api/cloudflare-tunnel/script?os=linux&port=${safePort}`}
+              download="start-cloudflare-tunnel.sh"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Ladda ner startskript (.sh)
+            </a>
+            <a
+              href={`/api/cloudflare-tunnel/script?os=win&port=${safePort}`}
+              download="start-cloudflare-tunnel.bat"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Ladda ner för Windows (.bat)
+            </a>
+          </div>
+        </div>
+      </details>
 
       {status?.recentLogs && status.recentLogs.length > 0 && (
         <div className="bg-slate-950 text-slate-200 rounded-lg p-3 font-mono text-[11px] max-h-36 overflow-y-auto space-y-1">

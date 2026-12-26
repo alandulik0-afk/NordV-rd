@@ -156,8 +156,7 @@ export function registerCloudflareTunnelRoutes(
   const startChild = (cfg: SavedTunnelConfig) => {
     if (!cloudflaredInstalled) {
       running = false;
-      lastError =
-        'cloudflared är inte installerat på den här värdservern. Använd kommandot eller startskriptet nedan på din egen dator/server.';
+      lastError = null;
       return false;
     }
     stopChild();
@@ -536,12 +535,13 @@ export function registerCloudflareTunnelRoutes(
       const started = startChild(cfg);
       onEvent?.('cloudflare_tunnel_selected', `Valde tunnel ${tunnelId} för localhost:${port}`);
 
-      res.status(started ? 200 : 202).json({
+      res.status(200).json({
         ok: true,
         started,
+        mode: started ? 'local' : 'remote',
         message: started
           ? `Vald Cloudflare-tunnel startades mot localhost:${port}.`
-          : `Vald tunnel och port (${port}) sparades. Kör startkommandot på din server med cloudflared.`,
+          : `Vald tunnel och port (${port}) sparades i fjärrläge. Ingen egen värdserver krävs för att hantera eller peka om tunneln.`,
         status: getStatus(),
       });
     } catch (err) {
@@ -657,6 +657,7 @@ export function registerCloudflareTunnelRoutes(
     const tunnelId = typeof req.body?.tunnelId === 'string' ? req.body.tunnelId.trim() : '';
     const hostname =
       typeof req.body?.hostname === 'string' ? req.body.hostname.trim().toLowerCase() : '';
+    const rawTargetUrl = typeof req.body?.targetUrl === 'string' ? req.body.targetUrl.trim() : '';
     const port = parsePort(req.body?.port ?? 3000);
     const protocol = req.body?.protocol === 'https' ? 'https' : 'http';
 
@@ -668,12 +669,45 @@ export function registerCloudflareTunnelRoutes(
       res.status(400).json({ error: 'Ange en giltig publik domän (t.ex. app.dindoman.se).' });
       return;
     }
-    if (port === null) {
-      res.status(400).json({ error: 'Ange en giltig localhost-port (1–65535).' });
-      return;
-    }
 
-    const service = `${protocol}://localhost:${port}`;
+    let service = '';
+    if (rawTargetUrl) {
+      let parsedTarget: URL | null = null;
+      try {
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawTargetUrl) && !/^https?:\/\//i.test(rawTargetUrl)) {
+          parsedTarget = null;
+        } else {
+          const candidate = /^https?:\/\//i.test(rawTargetUrl)
+            ? rawTargetUrl
+            : `https://${rawTargetUrl}`;
+          const u = new URL(candidate);
+          if (
+            (u.protocol === 'https:' || u.protocol === 'http:') &&
+            !u.username &&
+            !u.password &&
+            u.hostname &&
+            u.hostname.includes('.')
+          ) {
+            parsedTarget = u;
+          }
+        }
+      } catch {
+        parsedTarget = null;
+      }
+      if (!parsedTarget) {
+        res.status(400).json({
+          error: 'Ange en giltig publik http/https-URL (t.ex. https://minsida.se).',
+        });
+        return;
+      }
+      service = `${parsedTarget.protocol}//${parsedTarget.host}`;
+    } else {
+      if (port === null) {
+        res.status(400).json({ error: 'Ange en giltig localhost-port (1–65535).' });
+        return;
+      }
+      service = `${protocol}://localhost:${port}`;
+    }
     try {
       const existingRes = await cfFetchWithToken(
         apiToken,
@@ -803,12 +837,13 @@ export function registerCloudflareTunnelRoutes(
 
     restartCount = 0;
     const started = startChild(cfg);
-    res.status(started ? 200 : 202).json({
+    res.status(200).json({
       ok: true,
       started,
+      mode: started ? 'local' : 'remote',
       message: started
         ? `Cloudflare Tunnel startades och kopplades mot localhost:${port}.`
-        : `Tunneltoken och port (${port}) sparades. Kör startkommandot nedan på din server där cloudflared är installerat.`,
+        : `Tunneltoken och port (${port}) sparades i fjärrläge. Ingen egen värdserver behövs för att hantera tunneln — eller skapa en inbyggd /t/namn-tunnel direkt nedan.`,
       status: getStatus(),
     });
   });
