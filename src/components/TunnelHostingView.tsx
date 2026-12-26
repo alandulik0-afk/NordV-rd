@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Check,
   Copy,
+  Database,
   ExternalLink,
   KeyRound,
   Lock,
@@ -28,8 +29,10 @@ import type {
   MonitorTarget,
   TunnelRoute,
 } from '../types';
+import { ServerSqliteTab } from './ServerSqliteTab';
+import { CloudflareTokenConnector } from './CloudflareTokenConnector';
 
-export type HostingSubTab = 'always-on' | 'tunnels' | 'vpn';
+export type HostingSubTab = 'always-on' | 'tunnels' | 'vpn' | 'server';
 
 interface TunnelHostingViewProps {
   sites: HostedSite[];
@@ -228,14 +231,28 @@ export function TunnelHostingView({
   const handleToggleSite247 = async (site: HostedSite) => {
     const existing = monitorBySiteSlug.get(site.slug);
     setTogglingSiteSlug(site.slug);
+    const updateOptOut = (slug: string, optedOut: boolean) => {
+      try {
+        const raw = window.localStorage.getItem('nordvard_247_optout_v1');
+        const arr: string[] = raw ? JSON.parse(raw) : [];
+        const set = new Set(Array.isArray(arr) ? arr : []);
+        if (optedOut) set.add(slug);
+        else set.delete(slug);
+        window.localStorage.setItem('nordvard_247_optout_v1', JSON.stringify([...set]));
+      } catch {
+        // ignore
+      }
+    };
     try {
       if (existing) {
         const res = await fetch(`/api/monitors/${existing.id}`, { method: 'DELETE' });
         if (res.ok) {
+          updateOptOut(site.slug, true);
           setMonitors((prev) => prev.filter((m) => m.id !== existing.id));
           onNotify(`24/7 stängdes av för "${site.title}".`);
         }
       } else {
+        updateOptOut(site.slug, false);
         const res = await fetch('/api/monitors', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -600,6 +617,7 @@ GITHUB_CLIENT_SECRET=""`;
             { id: 'always-on', label: '24/7 Webbhotell', icon: Activity },
             { id: 'tunnels', label: 'Tunnelhotell', icon: Terminal },
             { id: 'vpn', label: 'Website VPN', icon: Shield },
+            { id: 'server', label: 'Server & SQLite', icon: Database },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -628,11 +646,12 @@ GITHUB_CLIENT_SECRET=""`;
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-xl font-semibold text-slate-900">
-                Välj 24/7 för dina webbsidor
+                Automatisk 24/7-drift för alla sidor
               </h2>
               <p className="mt-1 text-sm text-slate-600">
-                Slå på eller av 24/7-övervakning och keep-alive direkt på dina befintliga sidor —
-                du behöver inte skapa någon separat 24/7-sida.
+                Alla dina webbsidor aktiveras automatiskt för 24/7-drift och keep-alive — du behöver
+                inte klicka på &quot;Hosta 24/7&quot; varje gång. Stäng bara av här om du vill pausa
+                en enskild sida.
               </p>
             </div>
             <button
@@ -1047,6 +1066,11 @@ GITHUB_CLIENT_SECRET=""`;
       {/* ── SUB-TAB 2: Tunnelhotell ─────────────────────────────────────────── */}
       {subTab === 'tunnels' && (
         <div className="space-y-8">
+          <CloudflareTokenConnector
+            onNotify={onNotify}
+            onPortChange={(p) => setLocalPort(p)}
+          />
+
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="font-display text-xl font-semibold text-slate-900">
@@ -1623,6 +1647,14 @@ GITHUB_CLIENT_SECRET=""`;
             </div>
           )}
         </div>
+      )}
+      {/* ── SUB-TAB 4: Server & SQLite ──────────────────────────────────────── */}
+      {subTab === 'server' && (
+        <ServerSqliteTab
+          serverInfo={serverInfo}
+          onNotify={onNotify}
+          onRefreshServer={() => void loadState()}
+        />
       )}
     </div>
   );

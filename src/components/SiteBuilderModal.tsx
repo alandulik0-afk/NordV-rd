@@ -160,7 +160,7 @@ export function SiteBuilderModal({
   // Preview & save states
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [selectedVideoId, setSelectedVideoId] = useState(initialVideoEmbed?.id || '');
-  const [enable247, setEnable247] = useState(false);
+  const [enable247, setEnable247] = useState(true);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);

@@ -86,6 +86,16 @@ export interface Hosting247Deps {
   dataDir: string;
   getAppOrigin: () => string;
   hasLocalSite: (slug: string) => boolean;
+  getSqliteStatus?: () => {
+    ready: boolean;
+    engine: string;
+    fileName: string;
+    journalMode: string;
+    sizeBytes: number;
+    kvCount: number;
+    eventCount: number;
+    error?: string;
+  };
 }
 
 function normalizeSlug(input: unknown): string {
@@ -473,11 +483,17 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
   // ── Health / Keep-Alive Endpoint ──────────────────────────────────────────
   app.get('/api/health', (_req: Request, res: Response) => {
     const state = readState();
+    const sqlite = deps.getSqliteStatus?.();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       service: 'NordVärd 24/7 Webbhotell & Tunnelhotell',
+      nodeVersion: process.version,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      sqliteReady: Boolean(sqlite?.ready),
+      crashProtection: true,
+      idleShutdown: false,
+      cloudflareTunnelReady: true,
       activeMonitors: state.monitors.filter((m) => m.enabled).length,
       totalMonitors: state.monitors.length,
       activeTunnels: state.tunnels.filter((t) => t.enabled).length,
@@ -486,9 +502,49 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
     });
   });
 
+  // ── Deploy Configuration File Downloads (strict allowlist) ────────────────
+  const DEPLOY_FILES: Record<string, { relPath: string; contentType: string }> = {
+    'ecosystem.config.cjs': {
+      relPath: 'ecosystem.config.cjs',
+      contentType: 'application/javascript; charset=utf-8',
+    },
+    'nordvard.service': {
+      relPath: 'deploy/nordvard.service',
+      contentType: 'text/plain; charset=utf-8',
+    },
+    'cloudflared-config.yml': {
+      relPath: 'deploy/cloudflared-config.yml',
+      contentType: 'text/yaml; charset=utf-8',
+    },
+    'install-247.sh': {
+      relPath: 'deploy/install-247.sh',
+      contentType: 'text/x-shellscript; charset=utf-8',
+    },
+  };
+
+  app.get('/api/hosting247/deploy/:file', (req: Request, res: Response) => {
+    const name = typeof req.params.file === 'string' ? req.params.file : '';
+    const entry = DEPLOY_FILES[name];
+    if (!entry) {
+      res.status(404).json({ error: 'Filen hittades inte.' });
+      return;
+    }
+    const rootDir = path.resolve(process.cwd());
+    const fullPath = path.resolve(rootDir, entry.relPath);
+    if (!fullPath.startsWith(rootDir + path.sep) || !fs.existsSync(fullPath)) {
+      res.status(404).json({ error: 'Driftsfilen saknas på servern.' });
+      return;
+    }
+    res.setHeader('Content-Type', entry.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(fullPath);
+  });
+
   // ── Combined Overview API ─────────────────────────────────────────────────
   app.get('/api/hosting247', (_req: Request, res: Response) => {
     const state = readState();
+    const sqlite = deps.getSqliteStatus?.();
     res.json({
       monitors: state.monitors,
       tunnels: state.tunnels.map(readPublicTunnelView),
@@ -496,7 +552,19 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         appOrigin: deps.getAppOrigin(),
         nodeVersion: process.version,
-        aiConfigured: Boolean(process.env.GEMINI_API_KEY),
+        aiConfigured: Boolean(process.env.GEMINI_API_KEY || process.env.VIDEO_API_KEY),
+        videoAiConfigured: Boolean(process.env.VIDEO_API_KEY || process.env.GEMINI_API_KEY),
+        sqliteReady: Boolean(sqlite?.ready),
+        sqliteEngine: sqlite?.engine || 'node:sqlite',
+        sqliteJournalMode: sqlite?.journalMode || 'unknown',
+        sqliteSizeBytes: sqlite?.sizeBytes ?? 0,
+        sqliteKvCount: sqlite?.kvCount ?? 0,
+        sqliteEventCount: sqlite?.eventCount ?? 0,
+        crashProtection: true,
+        autoRestartReady: true,
+        idleShutdown: false,
+        keepAliveTimeoutMs: 65_000,
+        cloudflareTunnelReady: true,
         timestamp: new Date().toISOString(),
       },
     });
@@ -576,6 +644,66 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
       void runMonitorCheck(monitor.id);
     });
     res.status(201).json({ monitor });
+  });
+
+  app.post('/api/monitors/sync-sites', (req: Request, res: Response) => {
+    const rawSites = Array.isArray(req.body?.sites) ? req.body.sites : [];
+    const intervalVal = ALLOWED_INTERVALS.has(Number(req.body?.intervalMinutes))
+      ? Number(req.body.intervalMinutes)
+      : 5;
+
+    const state = readState();
+    const existingSlugs = new Set(
+      state.monitors.map((m) => m.siteSlug).filter((s): s is string => Boolean(s))
+    );
+    const created: MonitorTarget[] = [];
+
+    for (const entry of rawSites) {
+      if (state.monitors.length >= MAX_MONITORS) break;
+      const slug = normalizeSlug(entry?.slug);
+      if (!slug || !VALID_SLUG_RE.test(slug) || RESERVED_TUNNEL_SLUGS.has(slug)) continue;
+      if (existingSlugs.has(slug)) continue;
+
+      const title =
+        typeof entry?.title === 'string' && entry.title.trim()
+          ? entry.title.trim().slice(0, 80)
+          : slug;
+
+      const monitor: MonitorTarget = {
+        id: `mon-${crypto.randomBytes(6).toString('hex')}`,
+        name: title,
+        url: `${deps.getAppOrigin()}/s/${slug}`,
+        siteSlug: slug,
+        intervalMinutes: intervalVal,
+        enabled: true,
+        keepAlive: true,
+        createdAt: new Date().toISOString(),
+        lastCheckedAt: null,
+        lastStatus: 'pending',
+        lastStatusCode: null,
+        lastLatencyMs: null,
+        consecutiveFailures: 0,
+        totalChecks: 0,
+        totalOk: 0,
+        uptimePercent: 100,
+        avgLatencyMs: 0,
+        checks: [],
+      };
+      state.monitors.unshift(monitor);
+      existingSlugs.add(slug);
+      created.push(monitor);
+    }
+
+    if (created.length > 0) {
+      writeState(state);
+      created.forEach((m, idx) => {
+        setTimeout(() => {
+          void runMonitorCheck(m.id);
+        }, idx * 250);
+      });
+    }
+
+    res.json({ created, monitors: state.monitors });
   });
 
   app.post('/api/monitors/:id/check', async (req: Request, res: Response) => {

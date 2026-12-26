@@ -27,6 +27,8 @@ import {
 } from './server/oauthHelpers.ts';
 import { registerHosting247Routes } from './server/hosting247.ts';
 import { registerWebVpnRoutes } from './server/webVpn.ts';
+import { createSqliteStore, registerSqliteRoutes } from './server/sqliteStore.ts';
+import { registerCloudflareTunnelRoutes } from './server/cloudflareTunnel.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -2267,16 +2269,25 @@ async function startServer() {
     });
   });
 
+  // ── Built-in SQLite Persistent Store (node:sqlite, WAL mode) ─────────────
+  const sqliteStore = registerSqliteRoutes(app, DATA_DIR, createSqliteStore(DATA_DIR));
+
   // ── 24/7 Webbhotell & Tunnelhotell Routes ─────────────────────────────────
   registerHosting247Routes(app, {
     dataDir: DATA_DIR,
     getAppOrigin: getAppUrl,
     hasLocalSite: (slug) => readSites().some((s) => s.slug === slug),
+    getSqliteStatus: () => sqliteStore.getStatus(),
   });
 
   // ── Website VPN (Server-Side Private Web Proxy) ───────────────────────────
   registerWebVpnRoutes(app, {
     getAppOrigin: getAppUrl,
+  });
+
+  // ── Cloudflare Tunnel Token Connector ─────────────────────────────────────
+  const cfTunnel = registerCloudflareTunnelRoutes(app, DATA_DIR, (type, detail) => {
+    sqliteStore.logEvent(type, detail);
   });
 
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
@@ -2294,8 +2305,47 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`NordVärd körs på http://localhost:${PORT}`);
+  });
+
+  // Stable keep-alive tuning for Cloudflare Tunnel / reverse proxies (no idle shutdown)
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 300_000;
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    sqliteStore.logEvent('server_shutdown', `Stänger ner säkert (${signal})`);
+    cfTunnel.stop();
+    server.close(() => {
+      sqliteStore.close();
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => {
+      sqliteStore.close();
+      process.exit(0);
+    }, 8_000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    console.error('[unhandledRejection]', msg);
+    sqliteStore.logEvent('unhandled_rejection', msg.slice(0, 300));
+  });
+
+  process.on('uncaughtException', (err) => {
+    console.error('[uncaughtException]', err?.message || err);
+    sqliteStore.logEvent('uncaught_exception', String(err?.message || err).slice(0, 300));
+    sqliteStore.close();
+    // Exit non-zero so systemd (Restart=always) or PM2 (autorestart: true) restarts cleanly
+    process.exit(1);
   });
 }
 

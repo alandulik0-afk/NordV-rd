@@ -178,6 +178,68 @@ function WorkspaceApp() {
     }
   }, [activeTab, fetchMonitors]);
 
+  // Automatically enable 24/7 hosting for all sites by default (respecting explicit opt-outs)
+  useEffect(() => {
+    if (!user || sites.length === 0) return;
+    let optOut = new Set<string>();
+    try {
+      const raw = window.localStorage.getItem('nordvard_247_optout_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) optOut = new Set(parsed.filter((x) => typeof x === 'string'));
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    const toSync = sites
+      .filter((s) => !optOut.has(s.slug) && !monitorIdBySlug.has(s.slug))
+      .map((s) => ({ slug: s.slug, title: s.title }));
+
+    if (toSync.length === 0) return;
+
+    let cancelled = false;
+    fetch('/api/monitors/sync-sites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sites: toSync, intervalMinutes: 5 }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.monitors)) return;
+        const nextSlugs = new Set<string>();
+        const nextMap = new Map<string, string>();
+        for (const m of data.monitors as Array<{ id: string; siteSlug?: string; enabled: boolean }>) {
+          if (m.siteSlug) {
+            nextMap.set(m.siteSlug, m.id);
+            if (m.enabled) nextSlugs.add(m.siteSlug);
+          }
+        }
+        setEnabled247Slugs(nextSlugs);
+        setMonitorIdBySlug(nextMap);
+      })
+      .catch(() => {
+        // non-fatal background sync
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, sites, monitorIdBySlug]);
+
+  const update247OptOut = (slug: string, optedOut: boolean) => {
+    try {
+      const raw = window.localStorage.getItem('nordvard_247_optout_v1');
+      const arr: string[] = raw ? JSON.parse(raw) : [];
+      const set = new Set(Array.isArray(arr) ? arr : []);
+      if (optedOut) set.add(slug);
+      else set.delete(slug);
+      window.localStorage.setItem('nordvard_247_optout_v1', JSON.stringify([...set]));
+    } catch {
+      // ignore
+    }
+  };
+
   const handleToggleSite247 = async (site: HostedSite) => {
     const existingId = monitorIdBySlug.get(site.slug);
     setToggling247Slug(site.slug);
@@ -185,6 +247,7 @@ function WorkspaceApp() {
       if (existingId) {
         const res = await fetch(`/api/monitors/${existingId}`, { method: 'DELETE' });
         if (!res.ok) throw new Error('Kunde inte stänga av 24/7.');
+        update247OptOut(site.slug, true);
         setEnabled247Slugs((prev) => {
           const next = new Set(prev);
           next.delete(site.slug);
@@ -197,6 +260,7 @@ function WorkspaceApp() {
         });
         showToast(`24/7 stängdes av för "${site.title}".`);
       } else {
+        update247OptOut(site.slug, false);
         const res = await fetch('/api/monitors', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

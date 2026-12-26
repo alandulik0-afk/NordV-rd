@@ -1,0 +1,21 @@
+# NordVard Cloudflare Tunnel configuration (24/7 persistent tunnel)
+# Replace <TUNNEL_UUID> and <DIN-DOMAN.SE> with values from:
+#   cloudflared tunnel create nordvard
+#   cloudflared tunnel route dns nordvard din-doman.se
+
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+
+protocol: quic
+grace-period: 30s
+retries: 10
+
+ingress:
+  - hostname: <DIN-DOMAN.SE>
+    service: http://127.0.0.1:3000
+    originRequest:
+      connectTimeout: 30s
+      keepAliveTimeout: 90s
+      keepAliveConnections: 64
+      noTLSVerify: false
+  - service: http_status:404

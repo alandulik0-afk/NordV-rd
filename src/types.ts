@@ -133,6 +133,32 @@ export interface Hosting247ServerInfo {
   appOrigin: string;
   nodeVersion: string;
   aiConfigured?: boolean;
+  videoAiConfigured?: boolean;
+  sqliteReady?: boolean;
+  sqliteEngine?: string;
+  sqliteJournalMode?: string;
+  sqliteSizeBytes?: number;
+  sqliteKvCount?: number;
+  sqliteEventCount?: number;
+  crashProtection?: boolean;
+  autoRestartReady?: boolean;
+  idleShutdown?: boolean;
+  keepAliveTimeoutMs?: number;
+  cloudflareTunnelReady?: boolean;
   timestamp: string;
+}
+
+export interface SqliteItem {
+  namespace: string;
+  key: string;
+  value: string;
+  updatedAt: string;
+}
+
+export interface SqliteEvent {
+  id: number;
+  eventType: string;
+  detail: string;
+  createdAt: string;
 }
 
