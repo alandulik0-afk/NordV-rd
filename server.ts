@@ -2691,10 +2691,14 @@ async function startServer() {
   const sqliteStore = registerSqliteRoutes(app, DATA_DIR, createSqliteStore(DATA_DIR));
 
   // ── 24/7 Webbhotell & Tunnelhotell Routes ─────────────────────────────────
-  registerHosting247Routes(app, {
+  let localhostHotelRef: ReturnType<typeof registerLocalhostHotelRoutes> | null = null;
+  const hosting247 = registerHosting247Routes(app, {
     dataDir: DATA_DIR,
     getAppOrigin: getAppUrl,
     hasLocalSite: (slug) => readSites().some((s) => s.slug === slug),
+    isLocalhostRoomOnline: (slug) => localhostHotelRef?.isRoomOnline(slug) ?? null,
+    forwardToLocalhostRoom: async (slug, req, res, subPath) =>
+      localhostHotelRef ? localhostHotelRef.forwardToRoom(slug, req, res, subPath) : false,
     getSqliteStatus: () => sqliteStore.getStatus(),
   });
 
@@ -2714,7 +2718,14 @@ async function startServer() {
     onEvent: (type, detail) => {
       sqliteStore.logEvent(type, detail);
     },
+    links: {
+      upsertMonitor: (input) => hosting247.upsertLocalhostMonitor(input),
+      upsertTunnel: (input) => hosting247.upsertLocalhostTunnel(input),
+      connectCloudflare: (rawToken, port) => cfTunnel.connectWithToken(rawToken, port),
+      getCloudflareStatus: () => cfTunnel.getStatus(),
+    },
   });
+  localhostHotelRef = localhostHotel;
 
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
   if (!isProduction) {

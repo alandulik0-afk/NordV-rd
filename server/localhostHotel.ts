@@ -20,12 +20,17 @@ interface StoredRoom {
   port: number;
   tokenHash: string;
   tokenHint: string;
+  tokenRevoked?: boolean;
   createdAt: string;
   updatedAt: string;
   lastSeenAt: string | null;
   lastStatusCode: number | null;
   lastLatencyMs: number | null;
   requestsHandled: number;
+  tunnelSlug?: string | null;
+  monitorId?: string | null;
+  cloudflareLinked?: boolean;
+  cloudflarePort?: number | null;
 }
 
 export interface PublicLocalhostRoom {
@@ -34,6 +39,7 @@ export interface PublicLocalhostRoom {
   description: string;
   port: number;
   tokenHint: string;
+  tokenRevoked: boolean;
   online: boolean;
   activePollers: number;
   createdAt: string;
@@ -42,6 +48,10 @@ export interface PublicLocalhostRoom {
   lastStatusCode: number | null;
   lastLatencyMs: number | null;
   requestsHandled: number;
+  tunnelSlug: string | null;
+  monitorId: string | null;
+  cloudflareLinked: boolean;
+  cloudflarePort: number | null;
 }
 
 interface QueuedRelayJob {
@@ -365,14 +375,34 @@ void loop();
 `;
 }
 
+export interface LocalhostHotelLinks {
+  upsertMonitor: (input: { slug: string; name: string; port: number }) => { id: string };
+  upsertTunnel: (input: {
+    roomSlug: string;
+    name: string;
+    port: number;
+    preferredSlug?: string;
+  }) => { slug: string };
+  connectCloudflare: (
+    rawToken: string | null | undefined,
+    port: number
+  ) => { ok: boolean; started: boolean; error?: string };
+  getCloudflareStatus: () => { configured: boolean; running: boolean; port: number };
+}
+
 export function registerLocalhostHotelRoutes(
   app: Express,
   dataDir: string,
   options: {
     getAppOrigin: () => string;
     onEvent?: (type: string, detail: string) => void;
+    links?: LocalhostHotelLinks;
   }
-): { stop: () => void } {
+): {
+  stop: () => void;
+  isRoomOnline: (slug: string) => { online: boolean; port: number; lastLatencyMs: number | null } | null;
+  forwardToRoom: (slug: string, req: Request, res: Response, subPath: string) => Promise<boolean>;
+} {
   const storeFile = path.resolve(dataDir, 'localhost-hotel.json');
   const queueBySlug = new Map<string, QueuedRelayJob[]>();
   const pendingById = new Map<string, { slug: string; entry: PendingVisitor }>();
@@ -411,8 +441,9 @@ export function registerLocalhostHotelRoutes(
       name: room.name,
       description: room.description,
       port: room.port,
-      tokenHint: room.tokenHint,
-      online,
+      tokenHint: room.tokenRevoked ? 'Återkallad' : room.tokenHint,
+      tokenRevoked: Boolean(room.tokenRevoked),
+      online: !room.tokenRevoked && online,
       activePollers,
       createdAt: room.createdAt,
       updatedAt: room.updatedAt,
@@ -420,6 +451,10 @@ export function registerLocalhostHotelRoutes(
       lastStatusCode: room.lastStatusCode,
       lastLatencyMs: room.lastLatencyMs,
       requestsHandled: room.requestsHandled,
+      tunnelSlug: room.tunnelSlug ?? null,
+      monitorId: room.monitorId ?? null,
+      cloudflareLinked: Boolean(room.cloudflareLinked),
+      cloudflarePort: room.cloudflarePort ?? null,
     };
   };
 
@@ -431,6 +466,7 @@ export function registerLocalhostHotelRoutes(
     const candidateHash = sha256Hex(token);
     const rooms = readRooms();
     for (let i = 0; i < rooms.length; i++) {
+      if (rooms[i].tokenRevoked || !rooms[i].tokenHash) continue;
       if (timingSafeHexMatch(rooms[i].tokenHash, candidateHash)) {
         return { rooms, index: i, room: rooms[i] };
       }
@@ -534,7 +570,45 @@ export function registerLocalhostHotelRoutes(
       lastStatusCode: null,
       lastLatencyMs: null,
       requestsHandled: 0,
+      tunnelSlug: null,
+      monitorId: null,
+      cloudflareLinked: false,
+      cloudflarePort: null,
     };
+
+    const linkMessages: string[] = [];
+    const enable247 = req.body?.enable247 !== false;
+    const createTunnel = Boolean(req.body?.createTunnel);
+    const cfTokenRaw = typeof req.body?.cloudflareToken === 'string' ? req.body.cloudflareToken.trim() : '';
+    const linkCloudflare = Boolean(req.body?.linkCloudflare || cfTokenRaw);
+
+    if (options.links) {
+      if (enable247) {
+        const mon = options.links.upsertMonitor({ slug, name, port });
+        room.monitorId = mon.id;
+        linkMessages.push('24/7-server kopplad');
+      }
+      if (createTunnel) {
+        const tun = options.links.upsertTunnel({
+          roomSlug: slug,
+          name,
+          port,
+          preferredSlug: typeof req.body?.tunnelSlug === 'string' ? req.body.tunnelSlug : slug,
+        });
+        room.tunnelSlug = tun.slug;
+        linkMessages.push(`Tunnel /t/${tun.slug} kopplad`);
+      }
+      if (linkCloudflare) {
+        const cfRes = options.links.connectCloudflare(cfTokenRaw || null, port);
+        if (!cfRes.ok) {
+          res.status(400).json({ error: cfRes.error || 'Kunde inte koppla Cloudflare-token.' });
+          return;
+        }
+        room.cloudflareLinked = true;
+        room.cloudflarePort = port;
+        linkMessages.push(cfRes.started ? 'Cloudflare-tunnel startad 24/7' : 'Cloudflare-token kopplad');
+      }
+    }
 
     rooms.unshift(room);
     writeRooms(rooms);
@@ -543,6 +617,77 @@ export function registerLocalhostHotelRoutes(
     res.status(201).json({
       room: toPublicRoom(room),
       token: rawToken, // Shown once!
+      linked: linkMessages,
+    });
+  });
+
+  app.post('/api/localhost-hotel/rooms/:slug/link', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    const rooms = readRooms();
+    const idx = rooms.findIndex((r) => r.slug === slug);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Localhost-rummet hittades inte.' });
+      return;
+    }
+    if (!options.links) {
+      res.status(503).json({ error: 'Kopplingsmodulen är inte aktiverad.' });
+      return;
+    }
+
+    const room = rooms[idx];
+    const nextPort = req.body?.port !== undefined ? parsePort(req.body.port) : room.port;
+    if (nextPort === null) {
+      res.status(400).json({ error: 'Ange en giltig port (1–65535).' });
+      return;
+    }
+    room.port = nextPort;
+
+    const actions: string[] = [];
+    if (req.body?.enable247) {
+      const mon = options.links.upsertMonitor({ slug: room.slug, name: room.name, port: room.port });
+      room.monitorId = mon.id;
+      actions.push('24/7-server kopplad');
+    }
+    if (req.body?.createTunnel) {
+      const tun = options.links.upsertTunnel({
+        roomSlug: room.slug,
+        name: room.name,
+        port: room.port,
+        preferredSlug:
+          typeof req.body?.tunnelSlug === 'string' && req.body.tunnelSlug.trim()
+            ? req.body.tunnelSlug
+            : room.tunnelSlug || room.slug,
+      });
+      room.tunnelSlug = tun.slug;
+      actions.push(`Tunnel /t/${tun.slug} kopplad`);
+    }
+
+    const cfTokenRaw = typeof req.body?.cloudflareToken === 'string' ? req.body.cloudflareToken.trim() : '';
+    if (req.body?.linkCloudflare || cfTokenRaw) {
+      const cfRes = options.links.connectCloudflare(cfTokenRaw || null, room.port);
+      if (!cfRes.ok) {
+        res.status(400).json({ error: cfRes.error || 'Kunde inte koppla Cloudflare-token.' });
+        return;
+      }
+      room.cloudflareLinked = true;
+      room.cloudflarePort = room.port;
+      actions.push(
+        cfRes.started
+          ? `Cloudflare-tunnel startad 24/7 mot localhost:${room.port}`
+          : `Cloudflare-token sparad och kopplad mot localhost:${room.port}`
+      );
+    }
+
+    room.updatedAt = new Date().toISOString();
+    rooms[idx] = room;
+    writeRooms(rooms);
+    options.onEvent?.('localhost_room_linked', `Kopplade /l/${slug}: ${actions.join(', ') || 'uppdaterad'}`);
+
+    res.json({
+      ok: true,
+      room: toPublicRoom(room),
+      message: actions.length > 0 ? actions.join(' · ') : 'Rummet uppdaterades.',
+      cloudflare: options.links.getCloudflareStatus(),
     });
   });
 
@@ -559,6 +704,7 @@ export function registerLocalhostHotelRoutes(
       ...rooms[idx],
       tokenHash: sha256Hex(rawToken),
       tokenHint: `••••${rawToken.slice(-4)}`,
+      tokenRevoked: false,
       updatedAt: new Date().toISOString(),
     };
     writeRooms(rooms);
@@ -568,6 +714,31 @@ export function registerLocalhostHotelRoutes(
     res.json({
       room: toPublicRoom(rooms[idx]),
       token: rawToken, // Shown once!
+    });
+  });
+
+  app.post('/api/localhost-hotel/rooms/:slug/revoke', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    const rooms = readRooms();
+    const idx = rooms.findIndex((r) => r.slug === slug);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Localhost-rummet hittades inte.' });
+      return;
+    }
+    rooms[idx] = {
+      ...rooms[idx],
+      tokenHash: '',
+      tokenHint: 'Återkallad',
+      tokenRevoked: true,
+      updatedAt: new Date().toISOString(),
+    };
+    writeRooms(rooms);
+    dropRoomRuntime(slug);
+    options.onEvent?.('localhost_room_revoked', `Återkallade agenttoken för /l/${slug}`);
+
+    res.json({
+      ok: true,
+      room: toPublicRoom(rooms[idx]),
     });
   });
 
@@ -861,6 +1032,33 @@ export function registerLocalhostHotelRoutes(
     });
   };
 
+  const isRoomOnline = (
+    rawSlug: string
+  ): { online: boolean; port: number; lastLatencyMs: number | null } | null => {
+    const slug = normalizeSlug(rawSlug);
+    const room = readRooms().find((r) => r.slug === slug);
+    if (!room) return null;
+    if (room.tokenRevoked) return { online: false, port: room.port, lastLatencyMs: room.lastLatencyMs };
+    const seenMs = lastSeenMsBySlug.get(slug) ?? (room.lastSeenAt ? new Date(room.lastSeenAt).getTime() : 0);
+    const pollers = pollersBySlug.get(slug) || [];
+    const online = pollers.some((p) => !p.settled) || (seenMs > 0 && Date.now() - seenMs <= ONLINE_WINDOW_MS);
+    return { online, port: room.port, lastLatencyMs: room.lastLatencyMs };
+  };
+
+  const forwardToRoom = async (
+    rawSlug: string,
+    req: Request,
+    res: Response,
+    subPath: string
+  ): Promise<boolean> => {
+    const slug = normalizeSlug(rawSlug);
+    const state = isRoomOnline(slug);
+    if (!state || !state.online) return false;
+    req.params = { ...req.params, slug, '0': subPath };
+    await handleRelayRequest(req, res);
+    return true;
+  };
+
   app.all('/l/:slug', (req: Request, res: Response) => {
     void handleRelayRequest(req, res);
   });
@@ -874,5 +1072,7 @@ export function registerLocalhostHotelRoutes(
         dropRoomRuntime(slug);
       }
     },
+    isRoomOnline,
+    forwardToRoom,
   };
 }

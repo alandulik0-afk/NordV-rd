@@ -149,7 +149,14 @@ export function registerCloudflareTunnelRoutes(
   app: Express,
   dataDir: string,
   onEvent?: (type: string, detail: string) => void
-): { stop: () => void } {
+): {
+  stop: () => void;
+  getStatus: () => CloudflareTunnelStatus;
+  connectWithToken: (
+    rawToken: string | null | undefined,
+    port: number
+  ) => { ok: boolean; started: boolean; error?: string; status: CloudflareTunnelStatus };
+} {
   const configFile = path.resolve(dataDir, 'cloudflared.json');
   const cloudflaredBin = resolveCloudflaredBin();
   const cloudflaredInstalled = Boolean(cloudflaredBin);
@@ -1073,10 +1080,51 @@ export function registerCloudflareTunnelRoutes(
     res.send(sh);
   });
 
+  const connectWithToken = (
+    rawToken: string | null | undefined,
+    port: number
+  ): { ok: boolean; started: boolean; error?: string; status: CloudflareTunnelStatus } => {
+    const validPort = parsePort(port);
+    if (validPort === null) {
+      return { ok: false, started: false, error: 'Ange en giltig port (1–65535).', status: getStatus() };
+    }
+    const existing = readActiveConfig();
+    const tokenToUse = (rawToken || '').trim() || existing?.token || '';
+    if (!tokenToUse || !TOKEN_RE.test(tokenToUse)) {
+      return {
+        ok: false,
+        started: false,
+        error: 'Ogiltig eller saknad Cloudflare tunneltoken (minst 20 tecken).',
+        status: getStatus(),
+      };
+    }
+    const cfg: SavedTunnelConfig = {
+      token: tokenToUse,
+      port: validPort,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      writeConfig(cfg);
+    } catch (err) {
+      return {
+        ok: false,
+        started: false,
+        error: err instanceof Error ? err.message : 'Kunde inte spara tunnelkonfiguration.',
+        status: getStatus(),
+      };
+    }
+    restartCount = 0;
+    const started = startChild(cfg);
+    onEvent?.('cloudflare_tunnel_linked', `Cloudflare-token kopplad mot localhost:${validPort}`);
+    return { ok: true, started, status: getStatus() };
+  };
+
   return {
     stop: () => {
       clearInterval(watchdog);
       stopChild();
     },
+    getStatus,
+    connectWithToken,
   };
 }

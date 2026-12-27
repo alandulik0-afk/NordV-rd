@@ -44,6 +44,7 @@ export interface MonitorTarget {
   name: string;
   url: string;
   siteSlug?: string;
+  localhostRoomSlug?: string;
   intervalMinutes: number;
   enabled: boolean;
   keepAlive: boolean;
@@ -65,6 +66,7 @@ export interface TunnelRoute {
   slug: string;
   name: string;
   targetUrl: string;
+  localhostRoomSlug?: string;
   description: string;
   enabled: boolean;
   isPrivate: boolean;
@@ -87,6 +89,15 @@ export interface Hosting247Deps {
   dataDir: string;
   getAppOrigin: () => string;
   hasLocalSite: (slug: string) => boolean;
+  isLocalhostRoomOnline?: (
+    slug: string
+  ) => { online: boolean; port: number; lastLatencyMs: number | null } | null;
+  forwardToLocalhostRoom?: (
+    slug: string,
+    req: Request,
+    res: Response,
+    subPath: string
+  ) => Promise<boolean>;
   getSqliteStatus?: () => {
     ready: boolean;
     engine: string;
@@ -368,7 +379,21 @@ function buildErrorPage(statusCode: number, title: string, detail: string): stri
 </html>`;
 }
 
-export function registerHosting247Routes(app: Express, deps: Hosting247Deps): void {
+export interface Hosting247Api {
+  upsertLocalhostMonitor: (input: {
+    slug: string;
+    name: string;
+    port: number;
+  }) => MonitorTarget;
+  upsertLocalhostTunnel: (input: {
+    roomSlug: string;
+    name: string;
+    port: number;
+    preferredSlug?: string;
+  }) => TunnelRoute;
+}
+
+export function registerHosting247Routes(app: Express, deps: Hosting247Deps): Hosting247Api {
   const { dataDir, hasLocalSite } = deps;
   const stateFile = path.resolve(dataDir, 'hosting247.json');
   const startedAt = Date.now();
@@ -521,7 +546,20 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
       if (!initial) return null;
 
       let check: MonitorCheck;
-      if (initial.siteSlug) {
+      if (initial.localhostRoomSlug && deps.isLocalhostRoomOnline) {
+        const roomState = deps.isLocalhostRoomOnline(initial.localhostRoomSlug);
+        check = {
+          timestamp: new Date().toISOString(),
+          ok: Boolean(roomState?.online),
+          statusCode: roomState?.online ? 200 : 503,
+          latencyMs: roomState?.lastLatencyMs ?? 1,
+          error: roomState?.online
+            ? undefined
+            : roomState
+              ? `Localhost-rum /l/${initial.localhostRoomSlug} (port ${roomState.port}) är offline`
+              : `Localhost-rum /l/${initial.localhostRoomSlug} hittades inte`,
+        };
+      } else if (initial.siteSlug) {
         if (hasLocalSite(initial.siteSlug)) {
           const start = Date.now();
           check = {
@@ -1051,6 +1089,37 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
       }
     }
 
+    if (tunnel.localhostRoomSlug && deps.forwardToLocalhostRoom) {
+      const prefix = `/t/${slug}`;
+      const rawSuffix = req.path.startsWith(prefix) ? req.path.slice(prefix.length) : '';
+      const cleanSub = rawSuffix.replace(/^\/+/, '');
+      const startLocal = Date.now();
+      const handled = await deps.forwardToLocalhostRoom(tunnel.localhostRoomSlug, req, res, cleanSub);
+      const nextState = readState();
+      const rec = nextState.tunnels.find((t) => t.slug === slug);
+      if (rec) {
+        rec.requestCount = (rec.requestCount || 0) + 1;
+        rec.lastRequestAt = new Date().toISOString();
+        rec.lastLatencyMs = Math.max(1, Date.now() - startLocal);
+        rec.lastStatusCode = handled ? res.statusCode : 503;
+        rec.lastError = handled ? undefined : 'Localhost-rummet är offline.';
+        writeState(nextState);
+      }
+      if (!handled && !res.headersSent) {
+        res
+          .status(503)
+          .type('html')
+          .send(
+            buildErrorPage(
+              503,
+              'Localhost-agent offline',
+              `Tunneln /t/${slug} är kopplad till /l/${tunnel.localhostRoomSlug}, men den lokala agenten körs inte just nu.`
+            )
+          );
+      }
+      return;
+    }
+
     const baseParsed = parsePublicHttpUrl(tunnel.targetUrl);
     if (!baseParsed) {
       res
@@ -1379,4 +1448,100 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): vo
         )
       );
   });
+
+  const upsertLocalhostMonitor = (input: {
+    slug: string;
+    name: string;
+    port: number;
+  }): MonitorTarget => {
+    const state = readState();
+    const existing = state.monitors.find((m) => m.localhostRoomSlug === input.slug);
+    const displayUrl = `${deps.getAppOrigin()}/l/${input.slug}`;
+    if (existing) {
+      existing.name = `${input.name} (localhost:${input.port})`;
+      existing.url = displayUrl;
+      existing.enabled = true;
+      existing.keepAlive = true;
+      writeState(state);
+      void runMonitorCheck(existing.id);
+      return existing;
+    }
+    const monitor: MonitorTarget = {
+      id: `mon-${crypto.randomBytes(6).toString('hex')}`,
+      name: `${input.name} (localhost:${input.port})`,
+      url: displayUrl,
+      localhostRoomSlug: input.slug,
+      intervalMinutes: 5,
+      enabled: true,
+      keepAlive: true,
+      createdAt: new Date().toISOString(),
+      lastCheckedAt: null,
+      lastStatus: 'pending',
+      lastStatusCode: null,
+      lastLatencyMs: null,
+      consecutiveFailures: 0,
+      totalChecks: 0,
+      totalOk: 0,
+      uptimePercent: 100,
+      avgLatencyMs: 0,
+      checks: [],
+    };
+    state.monitors.unshift(monitor);
+    writeState(state);
+    void runMonitorCheck(monitor.id);
+    return monitor;
+  };
+
+  const upsertLocalhostTunnel = (input: {
+    roomSlug: string;
+    name: string;
+    port: number;
+    preferredSlug?: string;
+  }): TunnelRoute => {
+    const state = readState();
+    const existingByRoom = state.tunnels.find((t) => t.localhostRoomSlug === input.roomSlug);
+    const desiredSlug = normalizeSlug(input.preferredSlug || input.roomSlug);
+    const targetSlug =
+      desiredSlug && VALID_SLUG_RE.test(desiredSlug) && !RESERVED_TUNNEL_SLUGS.has(desiredSlug)
+        ? desiredSlug
+        : input.roomSlug;
+
+    if (existingByRoom) {
+      existingByRoom.name = input.name;
+      existingByRoom.targetUrl = `${deps.getAppOrigin()}/l/${input.roomSlug}`;
+      existingByRoom.description = `Kopplad till Localhost-hotell /l/${input.roomSlug} (port ${input.port})`;
+      existingByRoom.enabled = true;
+      existingByRoom.updatedAt = new Date().toISOString();
+      writeState(state);
+      return existingByRoom;
+    }
+
+    const finalSlug = state.tunnels.some((t) => t.slug === targetSlug)
+      ? normalizeSlug(`${targetSlug}-lh`)
+      : targetSlug;
+    const now = new Date().toISOString();
+    const route: TunnelRoute = {
+      slug: finalSlug,
+      name: input.name,
+      targetUrl: `${deps.getAppOrigin()}/l/${input.roomSlug}`,
+      localhostRoomSlug: input.roomSlug,
+      description: `Kopplad till Localhost-hotell /l/${input.roomSlug} (port ${input.port})`,
+      enabled: true,
+      isPrivate: false,
+      createdAt: now,
+      updatedAt: now,
+      requestCount: 0,
+      lastRequestAt: null,
+      lastStatusCode: null,
+      lastLatencyMs: null,
+    };
+    state.tunnels.unshift(route);
+    writeState(state);
+    return route;
+  };
+
+  return {
+    upsertLocalhostMonitor,
+    upsertLocalhostTunnel,
+  };
 }

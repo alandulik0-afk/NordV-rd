@@ -17,6 +17,7 @@ interface LocalhostRoom {
   description: string;
   port: number;
   tokenHint: string;
+  tokenRevoked: boolean;
   online: boolean;
   activePollers: number;
   createdAt: string;
@@ -25,6 +26,17 @@ interface LocalhostRoom {
   lastStatusCode: number | null;
   lastLatencyMs: number | null;
   requestsHandled: number;
+  tunnelSlug: string | null;
+  monitorId: string | null;
+  cloudflareLinked: boolean;
+  cloudflarePort: number | null;
+}
+
+interface CfTunnelQuickStatus {
+  configured: boolean;
+  running: boolean;
+  tokenHint: string | null;
+  port: number;
 }
 
 interface LocalhostHotelPanelProps {
@@ -65,8 +77,24 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
   const [slugTouched, setSlugTouched] = useState(false);
   const [port, setPort] = useState('3000');
   const [description, setDescription] = useState('');
+  const [createEnable247, setCreateEnable247] = useState(true);
+  const [createWithTunnel, setCreateWithTunnel] = useState(true);
+  const [createCfToken, setCreateCfToken] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Cloudflare tunnel status (for reuse option)
+  const [cfStatus, setCfStatus] = useState<CfTunnelQuickStatus | null>(null);
+
+  // Per-room linking panel state
+  const [linkingSlug, setLinkingSlug] = useState<string | null>(null);
+  const [linkEnable247, setLinkEnable247] = useState(true);
+  const [linkCreateTunnel, setLinkCreateTunnel] = useState(true);
+  const [linkTunnelSlug, setLinkTunnelSlug] = useState('');
+  const [linkCloudflare, setLinkCloudflare] = useState(false);
+  const [linkCfToken, setLinkCfToken] = useState('');
+  const [linkSaving, setLinkSaving] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   // Newly created/rotated token (shown once!)
   const [revealed, setRevealed] = useState<{ slug: string; port: number; token: string } | null>(
@@ -79,10 +107,18 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
 
   const loadRooms = useCallback(async () => {
     try {
-      const res = await fetch('/api/localhost-hotel/rooms');
-      if (!res.ok) return;
-      const data = (await res.json()) as { rooms?: LocalhostRoom[] };
-      setRooms(Array.isArray(data.rooms) ? data.rooms : []);
+      const [roomsRes, cfRes] = await Promise.all([
+        fetch('/api/localhost-hotel/rooms'),
+        fetch('/api/cloudflare-tunnel/status'),
+      ]);
+      if (roomsRes.ok) {
+        const data = (await roomsRes.json()) as { rooms?: LocalhostRoom[] };
+        setRooms(Array.isArray(data.rooms) ? data.rooms : []);
+      }
+      if (cfRes.ok) {
+        const cfData = (await cfRes.json()) as CfTunnelQuickStatus;
+        setCfStatus(cfData);
+      }
     } catch {
       // non-fatal
     } finally {
@@ -136,6 +172,11 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
           slug: cleanSlug,
           port: numPort,
           description: description.trim(),
+          enable247: createEnable247,
+          createTunnel: createWithTunnel,
+          ...(createCfToken.trim()
+            ? { cloudflareToken: createCfToken.trim(), linkCloudflare: true }
+            : {}),
         }),
       });
       const data = await res.json();
@@ -152,13 +193,61 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       setSlug('');
       setSlugTouched(false);
       setDescription('');
+      setCreateCfToken('');
       setShowCreate(false);
       await loadRooms();
-      onNotify(`Skapade /l/${data.room.slug} för localhost:${data.room.port}.`);
+      const linkedInfo =
+        Array.isArray(data.linked) && data.linked.length > 0
+          ? ` (${data.linked.join(' · ')})`
+          : '';
+      onNotify(`Skapade /l/${data.room.slug} för localhost:${data.room.port}${linkedInfo}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Något gick fel.');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const openLinkPanel = (room: LocalhostRoom) => {
+    if (linkingSlug === room.slug) {
+      setLinkingSlug(null);
+      return;
+    }
+    setLinkError(null);
+    setLinkEnable247(true);
+    setLinkCreateTunnel(true);
+    setLinkTunnelSlug(room.tunnelSlug || room.slug);
+    setLinkCloudflare(room.cloudflareLinked || Boolean(cfStatus?.configured));
+    setLinkCfToken('');
+    setLinkingSlug(room.slug);
+  };
+
+  const handleSaveLinks = async (room: LocalhostRoom) => {
+    setLinkError(null);
+    setLinkSaving(true);
+    try {
+      const res = await fetch(`/api/localhost-hotel/rooms/${encodeURIComponent(room.slug)}/link`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          port: room.port,
+          enable247: linkEnable247,
+          createTunnel: linkCreateTunnel,
+          tunnelSlug: linkTunnelSlug.trim() || room.slug,
+          linkCloudflare: linkCloudflare || Boolean(linkCfToken.trim()),
+          ...(linkCfToken.trim() ? { cloudflareToken: linkCfToken.trim() } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte koppla tjänsterna.');
+      setLinkingSlug(null);
+      setLinkCfToken('');
+      await loadRooms();
+      onNotify(data.message || `Kopplingar sparade för /l/${room.slug}.`);
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : 'Kunde inte spara kopplingar.');
+    } finally {
+      setLinkSaving(false);
     }
   };
 
@@ -179,6 +268,21 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       onNotify(`Ny nyckel skapad för /l/${room.slug}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Kunde inte rotera nyckeln.');
+    }
+  };
+
+  const handleRevoke = async (room: LocalhostRoom) => {
+    try {
+      const res = await fetch(`/api/localhost-hotel/rooms/${encodeURIComponent(room.slug)}/revoke`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte återkalla nyckeln.');
+      if (revealed?.slug === room.slug) setRevealed(null);
+      await loadRooms();
+      onNotify(`Token återkallad för /l/${room.slug}. Ingen agent kan ansluta förrän du skapar en ny nyckel.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kunde inte återkalla nyckeln.');
     }
   };
 
@@ -474,6 +578,41 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
             />
           </div>
 
+          <div className="pt-2 border-t border-slate-100 space-y-3">
+            <div className="flex flex-wrap gap-5">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={createEnable247}
+                  onChange={(e) => setCreateEnable247(e.target.checked)}
+                  className="rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                />
+                Koppla till 24/7-servern (keep-alive)
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={createWithTunnel}
+                  onChange={(e) => setCreateWithTunnel(e.target.checked)}
+                  className="rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                />
+                Koppla till Tunnelhotellet (/t/{slug || 'namn'})
+              </label>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Cloudflare tunneltoken (valfritt — kopplar samma port till Cloudflare 24/7)
+              </label>
+              <input
+                type="password"
+                value={createCfToken}
+                onChange={(e) => setCreateCfToken(e.target.value)}
+                placeholder="Klistra in Cloudflare tunneltoken eller lämna tomt"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20 focus:border-[#1D4ED8]"
+              />
+            </div>
+          </div>
+
           {error && <p className="text-sm text-red-600">{error}</p>}
 
           <div className="flex items-center gap-3">
@@ -554,7 +693,9 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                         <ExternalLink className="w-3 h-3" />
                       </a>
                       <span className="font-mono text-slate-700">→ localhost:{room.port}</span>
-                      <span>Nyckel {room.tokenHint}</span>
+                      <span className={room.tokenRevoked ? 'text-amber-700 font-medium' : ''}>
+                        {room.tokenRevoked ? 'Token återkallad' : `Nyckel ${room.tokenHint}`}
+                      </span>
                       <span>{room.requestsHandled} anrop</span>
                       <span>
                         {room.lastLatencyMs !== null ? `${room.lastLatencyMs} ms` : 'Ingen latens än'}
@@ -565,6 +706,39 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                     {room.description && (
                       <p className="text-xs text-slate-500">{room.description}</p>
                     )}
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                      <span
+                        className={
+                          room.monitorId ? 'text-emerald-700 font-medium' : 'text-slate-400'
+                        }
+                      >
+                        {room.monitorId ? '24/7-server: Kopplad' : '24/7-server: Ej kopplad'}
+                      </span>
+                      {room.tunnelSlug ? (
+                        <a
+                          href={`/t/${room.tunnelSlug}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-emerald-700 font-medium hover:underline inline-flex items-center gap-1"
+                        >
+                          Tunnel: /t/{room.tunnelSlug}
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <span className="text-slate-400">Tunnelhotellet: Ej kopplad</span>
+                      )}
+                      <span
+                        className={
+                          room.cloudflareLinked ? 'text-emerald-700 font-medium' : 'text-slate-400'
+                        }
+                      >
+                        {room.cloudflareLinked
+                          ? `Cloudflare: Kopplad (port ${room.cloudflarePort ?? room.port})`
+                          : 'Cloudflare: Ej kopplad'}
+                      </span>
+                    </div>
+
                     {testInfo && (
                       <p
                         className={`text-xs font-medium ${
@@ -577,6 +751,13 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openLinkPanel(room)}
+                      className="px-2.5 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100/70 cursor-pointer"
+                    >
+                      {linkingSlug === room.slug ? 'Stäng koppling' : 'Koppla tunnel & 24/7'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => void copyText(publicUrl, `url-${room.slug}`, 'Länk kopierad!')}
@@ -611,8 +792,18 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 cursor-pointer"
                     >
                       <KeyRound className="w-3.5 h-3.5" />
-                      Ny nyckel
+                      {room.tokenRevoked ? 'Skapa ny nyckel' : 'Ny nyckel'}
                     </button>
+                    {!room.tokenRevoked && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRevoke(room)}
+                        title="Återkalla nuvarande agentnyckel omedelbart"
+                        className="px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50/70 border border-red-200 rounded-md hover:bg-red-100/70 cursor-pointer"
+                      >
+                        Återkalla
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleDelete(room)}
@@ -623,6 +814,98 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                     </button>
                   </div>
                 </div>
+
+                {linkingSlug === room.slug && (
+                  <div className="pt-3 border-t border-slate-100 bg-slate-50/70 -mx-5 px-5 pb-4 space-y-3">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Koppla token &amp; localhost:{room.port} till tunnel och 24/7-server
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkEnable247}
+                          onChange={(e) => setLinkEnable247(e.target.checked)}
+                          className="rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                        />
+                        Aktivera 24/7-serverövervakning &amp; keep-alive
+                      </label>
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkCreateTunnel}
+                          onChange={(e) => setLinkCreateTunnel(e.target.checked)}
+                          className="rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                        />
+                        Koppla Tunnelhotellet-länk (/t/{linkTunnelSlug || room.slug})
+                      </label>
+                    </div>
+
+                    {linkCreateTunnel && (
+                      <div className="max-w-xs">
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Tunneladress (/t/...)
+                        </label>
+                        <input
+                          type="text"
+                          value={linkTunnelSlug}
+                          onChange={(e) => setLinkTunnelSlug(slugifyRoom(e.target.value))}
+                          className="w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkCloudflare}
+                          onChange={(e) => setLinkCloudflare(e.target.checked)}
+                          className="rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                        />
+                        Koppla även Cloudflare tunneltoken mot localhost:{room.port}
+                        {cfStatus?.configured && cfStatus.tokenHint && (
+                          <span className="text-slate-500">
+                            (sparad token {cfStatus.tokenHint} kan återanvändas)
+                          </span>
+                        )}
+                      </label>
+                      {linkCloudflare && (
+                        <input
+                          type="password"
+                          value={linkCfToken}
+                          onChange={(e) => setLinkCfToken(e.target.value)}
+                          placeholder={
+                            cfStatus?.configured
+                              ? `Lämna tomt för sparad token (${cfStatus.tokenHint}) eller klistra in ny`
+                              : 'Klistra in din Cloudflare tunneltoken'
+                          }
+                          className="w-full max-w-md px-3 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                        />
+                      )}
+                    </div>
+
+                    {linkError && <p className="text-xs text-red-600">{linkError}</p>}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={linkSaving}
+                        onClick={() => void handleSaveLinks(room)}
+                        className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-50"
+                      >
+                        {linkSaving ? 'Kopplar...' : 'Spara kopplingar'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLinkingSlug(null)}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        Avbryt
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {isExpanded && (
                   <div className="pt-3 border-t border-slate-100 space-y-2.5">
