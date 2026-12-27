@@ -102,6 +102,7 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
   );
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
   const [testingSlug, setTestingSlug] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
 
@@ -129,7 +130,12 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
   useEffect(() => {
     void loadRooms();
     const timer = setInterval(() => void loadRooms(), 8000);
-    return () => clearInterval(timer);
+    const onCloudRestored = () => void loadRooms();
+    window.addEventListener('nordvard:cloud-restored', onCloudRestored);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('nordvard:cloud-restored', onCloudRestored);
+    };
   }, [loadRooms]);
 
   const copyText = async (text: string, key: string, notice?: string) => {
@@ -196,6 +202,7 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       setCreateCfToken('');
       setShowCreate(false);
       await loadRooms();
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       const linkedInfo =
         Array.isArray(data.linked) && data.linked.length > 0
           ? ` (${data.linked.join(' · ')})`
@@ -243,6 +250,7 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       setLinkingSlug(null);
       setLinkCfToken('');
       await loadRooms();
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(data.message || `Kopplingar sparade för /l/${room.slug}.`);
     } catch (err) {
       setLinkError(err instanceof Error ? err.message : 'Kunde inte spara kopplingar.');
@@ -265,6 +273,7 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       });
       setExpandedSlug(data.room.slug);
       await loadRooms();
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Ny nyckel skapad för /l/${room.slug}.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Kunde inte rotera nyckeln.');
@@ -280,6 +289,7 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       if (!res.ok) throw new Error(data.error || 'Kunde inte återkalla nyckeln.');
       if (revealed?.slug === room.slug) setRevealed(null);
       await loadRooms();
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Token återkallad för /l/${room.slug}. Ingen agent kan ansluta förrän du skapar en ny nyckel.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Kunde inte återkalla nyckeln.');
@@ -293,7 +303,9 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
       });
       if (!res.ok) return;
       if (revealed?.slug === room.slug) setRevealed(null);
+      setConfirmDeleteSlug(null);
       await loadRooms();
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Tog bort localhost-rummet /l/${room.slug}.`);
     } catch {
       onNotify('Kunde inte ta bort rummet just nu.');
@@ -804,14 +816,34 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                         Återkalla
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(room)}
-                      aria-label={`Ta bort ${room.name}`}
-                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {confirmDeleteSlug === room.slug ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(room)}
+                          className="px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer"
+                        >
+                          Bekräfta ta bort
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSlug(null)}
+                          className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          Avbryt
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSlug(room.slug)}
+                        aria-label={`Ta bort ${room.name}`}
+                        title="Ta bort rum (kräver bekräftelse)"
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
 

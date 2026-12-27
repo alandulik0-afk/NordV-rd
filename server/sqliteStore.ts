@@ -30,6 +30,10 @@ export interface SqliteStoreHandle {
     error?: string;
   };
   logEvent: (eventType: string, detail: string) => void;
+  exportKvItems: () => Array<{ namespace: string; key: string; value: string; updatedAt: string }>;
+  mergeKvItems: (
+    items: Array<{ namespace: string; key: string; value: string; updatedAt?: string }>
+  ) => number;
   close: () => void;
 }
 
@@ -162,10 +166,54 @@ export function createSqliteStore(dataDir: string): SqliteStoreHandle {
     logEvent('server_start', `Node.js ${process.version} · SQLite (${journalMode}) redo`);
   }
 
+  const exportKvItems = () => {
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare('SELECT namespace, key, value, updated_at FROM kv_store ORDER BY updated_at DESC LIMIT ?')
+        .all(MAX_KV_ITEMS);
+      return rows.map((r) => ({
+        namespace: String(r.namespace || 'default'),
+        key: String(r.key || ''),
+        value: String(r.value || ''),
+        updatedAt: String(r.updated_at || new Date().toISOString()),
+      }));
+    } catch {
+      return [];
+    }
+  };
+
+  const mergeKvItems = (
+    items: Array<{ namespace: string; key: string; value: string; updatedAt?: string }>
+  ): number => {
+    if (!db || !Array.isArray(items)) return 0;
+    const stmt = db.prepare(
+      'INSERT INTO kv_store (namespace, key, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    );
+    let count = 0;
+    for (const item of items.slice(0, MAX_KV_ITEMS)) {
+      const ns = typeof item?.namespace === 'string' ? item.namespace.trim().slice(0, MAX_NAMESPACE_LENGTH) : 'default';
+      const key = typeof item?.key === 'string' ? item.key.trim().slice(0, MAX_KEY_LENGTH) : '';
+      const value = typeof item?.value === 'string' ? item.value.slice(0, MAX_VALUE_LENGTH) : '';
+      if (!ns || !NS_RE.test(ns) || !key || !KEY_RE.test(key)) continue;
+      const updatedAt =
+        typeof item?.updatedAt === 'string' && item.updatedAt ? item.updatedAt : new Date().toISOString();
+      try {
+        stmt.run(ns, key, value, updatedAt);
+        count += 1;
+      } catch {
+        // skip invalid item
+      }
+    }
+    return count;
+  };
+
   return {
     isReady: () => Boolean(db),
     getStatus,
     logEvent,
+    exportKvItems,
+    mergeKvItems,
     close,
   };
 }

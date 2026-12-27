@@ -30,12 +30,15 @@ import { registerWebVpnRoutes } from './server/webVpn.ts';
 import { createSqliteStore, registerSqliteRoutes } from './server/sqliteStore.ts';
 import { registerCloudflareTunnelRoutes } from './server/cloudflareTunnel.ts';
 import { registerLocalhostHotelRoutes } from './server/localhostHotel.ts';
+import { registerBackupRoutes } from './server/backup.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Data storage anchored inside workspace ./data with strict boundary checks
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+// Data storage anchored inside workspace ./data (or persistent DATA_DIR env on Render/Docker)
+const RAW_DATA_DIR = (process.env.DATA_DIR || '').trim();
+const CUSTOM_DATA_DIR = Boolean(RAW_DATA_DIR && path.isAbsolute(RAW_DATA_DIR));
+const DATA_DIR = CUSTOM_DATA_DIR ? path.resolve(RAW_DATA_DIR) : path.resolve(process.cwd(), 'data');
 const VIDEOS_DIR = path.resolve(DATA_DIR, 'videos');
 const SITE_ASSETS_DIR = path.resolve(DATA_DIR, 'site-assets');
 const SITES_FILE = path.resolve(DATA_DIR, 'sites.json');
@@ -2726,6 +2729,17 @@ async function startServer() {
     },
   });
   localhostHotelRef = localhostHotel;
+
+  // ── Full Server Backup & Restore (non-destructive merge) ──────────────────
+  registerBackupRoutes(app, {
+    dataDir: DATA_DIR,
+    customDataDir: CUSTOM_DATA_DIR,
+    exportSqliteItems: () => sqliteStore.exportKvItems(),
+    mergeSqliteItems: (items) => sqliteStore.mergeKvItems(items),
+    onEvent: (type, detail) => {
+      sqliteStore.logEvent(type, detail);
+    },
+  });
 
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
   if (!isProduction) {

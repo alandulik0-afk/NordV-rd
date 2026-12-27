@@ -173,5 +173,109 @@ service cloud.firestore {
         && isValidSlug(slug)
         && existing().ownerId == request.auth.uid;
     }
+
+    // 5. Hardened Owner-Only Cloud Server Backups
+    function isValidUid(uid) {
+      return uid is string
+        && uid.size() >= 1
+        && uid.size() <= 128
+        && uid.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function hasStrictBackupKeys(data) {
+      return data.keys().hasAll([
+        'ownerId',
+        'version',
+        'counts',
+        'hosting247',
+        'localhostHotel',
+        'sqliteItems',
+        'sites',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'version',
+        'counts',
+        'hosting247',
+        'localhostHotel',
+        'sqliteItems',
+        'sites',
+        'updatedAt'
+      ]);
+    }
+
+    function isValidBackupCounts(counts) {
+      return counts is map
+        && counts.keys().hasAll(['sites', 'monitors', 'tunnels', 'localhostRooms', 'sqliteItems'])
+        && counts.keys().hasOnly(['sites', 'monitors', 'tunnels', 'localhostRooms', 'sqliteItems'])
+        && counts.sites is int && counts.sites >= 0 && counts.sites <= 500
+        && counts.monitors is int && counts.monitors >= 0 && counts.monitors <= 500
+        && counts.tunnels is int && counts.tunnels >= 0 && counts.tunnels <= 500
+        && counts.localhostRooms is int && counts.localhostRooms >= 0 && counts.localhostRooms <= 500
+        && counts.sqliteItems is int && counts.sqliteItems >= 0 && counts.sqliteItems <= 500;
+    }
+
+    function isValidServerBackup(data, uid) {
+      return data.ownerId is string
+        && data.ownerId == uid
+        && isValidUid(data.ownerId)
+        && data.version == 1
+        && isValidBackupCounts(data.counts)
+        && data.hosting247 is map
+        && data.hosting247.keys().hasAll(['monitors', 'tunnels'])
+        && data.hosting247.keys().hasOnly(['monitors', 'tunnels'])
+        && data.hosting247.monitors is list
+        && data.hosting247.monitors.size() <= 80
+        && (data.hosting247.monitors.size() == 0 || data.hosting247.monitors[0] is map)
+        && data.hosting247.tunnels is list
+        && data.hosting247.tunnels.size() <= 80
+        && (data.hosting247.tunnels.size() == 0 || data.hosting247.tunnels[0] is map)
+        && data.localhostHotel is list
+        && data.localhostHotel.size() <= 40
+        && (data.localhostHotel.size() == 0 || data.localhostHotel[0] is map)
+        && data.sqliteItems is list
+        && data.sqliteItems.size() <= 500
+        && (data.sqliteItems.size() == 0 || data.sqliteItems[0] is map)
+        && data.sites is list
+        && data.sites.size() <= 100
+        && (data.sites.size() == 0 || data.sites[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    match /server_backups/{uid} {
+      // Strictly private: only the authenticated owner can read their own backup
+      allow get: if isSignedIn() && isValidUid(uid) && request.auth.uid == uid;
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidUid(uid)
+        && request.auth.uid == uid
+        && hasStrictBackupKeys(incoming())
+        && isValidServerBackup(incoming(), uid)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidUid(uid)
+        && request.auth.uid == uid
+        && isValidServerBackup(incoming(), uid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().version == existing().version
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'counts',
+          'hosting247',
+          'localhostHotel',
+          'sqliteItems',
+          'sites',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn()
+        && isVerified()
+        && isValidUid(uid)
+        && request.auth.uid == uid;
+    }
   }
 }

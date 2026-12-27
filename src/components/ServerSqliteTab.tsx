@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
+  Cloud,
   Database,
   Download,
   FileCode,
@@ -8,13 +9,23 @@ import {
   RefreshCw,
   Server,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type { Hosting247ServerInfo, SqliteEvent, SqliteItem } from '../types';
+import {
+  getCloudBackupMeta,
+  restoreServerBackupFromCloud,
+  saveServerBackupToCloud,
+  type CloudBackupMeta,
+} from '../lib/cloudBackup';
 
 interface ServerSqliteTabProps {
   serverInfo: Hosting247ServerInfo | null;
   onNotify: (message: string) => void;
   onRefreshServer: () => void;
+  userId?: string | null;
+  isSignedIn?: boolean;
+  onSignIn?: () => Promise<unknown>;
 }
 
 function formatBytes(bytes: number): string {
@@ -50,6 +61,9 @@ export function ServerSqliteTab({
   serverInfo,
   onNotify,
   onRefreshServer,
+  userId = null,
+  isSignedIn = false,
+  onSignIn,
 }: ServerSqliteTabProps) {
   const [items, setItems] = useState<SqliteItem[]>([]);
   const [events, setEvents] = useState<SqliteEvent[]>([]);
@@ -61,13 +75,31 @@ export function ServerSqliteTab({
   const [newVal, setNewVal] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [storageInfo, setStorageInfo] = useState<{
+    persistentEnvSet: boolean;
+    storageLabel: string;
+    backupExists: boolean;
+    backupUpdatedAt: string | null;
+    counts: {
+      sites: number;
+      monitors: number;
+      tunnels: number;
+      localhostRooms: number;
+      sqliteItems: number;
+    };
+  } | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [cloudMeta, setCloudMeta] = useState<CloudBackupMeta | null>(null);
+  const [cloudSaving, setCloudSaving] = useState(false);
+  const [cloudRestoring, setCloudRestoring] = useState(false);
 
   const loadData = useCallback(async (q = '') => {
     try {
       const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
-      const [itemsRes, eventsRes] = await Promise.all([
+      const [itemsRes, eventsRes, storageRes] = await Promise.all([
         fetch(`/api/sqlite/items${qs}`),
         fetch('/api/sqlite/events'),
+        fetch('/api/server/storage'),
       ]);
       if (itemsRes.ok) {
         const d = await itemsRes.json();
@@ -77,12 +109,111 @@ export function ServerSqliteTab({
         const d = await eventsRes.json();
         setEvents(Array.isArray(d.events) ? d.events : []);
       }
+      if (storageRes.ok) {
+        setStorageInfo(await storageRes.json());
+      }
     } catch {
       // non-fatal
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const loadCloudMeta = useCallback(async () => {
+    if (!userId) {
+      setCloudMeta(null);
+      return;
+    }
+    try {
+      setCloudMeta(await getCloudBackupMeta(userId));
+    } catch {
+      // non-fatal
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    void loadCloudMeta();
+    const onCloudRestored = () => {
+      void loadData(searchQuery);
+      void loadCloudMeta();
+    };
+    window.addEventListener('nordvard:cloud-restored', onCloudRestored);
+    return () => window.removeEventListener('nordvard:cloud-restored', onCloudRestored);
+  }, [loadCloudMeta, loadData, searchQuery]);
+
+  const handleSaveCloudNow = async () => {
+    if (!userId) return;
+    setCloudSaving(true);
+    setError(null);
+    try {
+      const res = await saveServerBackupToCloud(userId, { allowEmptyOverwrite: false });
+      if (res.skippedEmpty) {
+        onNotify('Det finns ingen lokal data att spara ännu — befintlig molnbackup behålls.');
+      } else {
+        onNotify(
+          `Allt sparat i molnet: ${res.counts.monitors} 24/7, ${res.counts.tunnels} tunnlar, ${res.counts.localhostRooms} localhost-rum, ${res.counts.sqliteItems} SQLite-poster.`
+        );
+        await loadCloudMeta();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte spara i molnet.');
+    } finally {
+      setCloudSaving(false);
+    }
+  };
+
+  const handleRestoreCloudNow = async () => {
+    if (!userId) return;
+    setCloudRestoring(true);
+    setError(null);
+    try {
+      const res = await restoreServerBackupFromCloud(userId);
+      if (!res.found) {
+        onNotify('Ingen molnbackup hittades ännu för ditt konto.');
+      } else {
+        const r = res.restored;
+        onNotify(
+          `Återställt från molnet: ${r.sites} sidor, ${r.monitors} 24/7, ${r.tunnels} tunnlar, ${r.localhostRooms} localhost-rum, ${r.sqliteItems} SQLite-poster.`
+        );
+        await Promise.all([loadData(searchQuery), loadCloudMeta()]);
+        onRefreshServer();
+        window.dispatchEvent(new Event('nordvard:cloud-restored'));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Kunde inte återställa från molnet.');
+    } finally {
+      setCloudRestoring(false);
+    }
+  };
+
+  const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRestoring(true);
+    setError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch('/api/server/backup/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Kunde inte återställa backup.');
+      const r = data.restored || {};
+      onNotify(
+        `Återställt: ${r.sites || 0} sidor, ${r.monitors || 0} 24/7, ${r.tunnels || 0} tunnlar, ${r.localhostRooms || 0} localhost-rum, ${r.sqliteItems || 0} SQLite-poster.`
+      );
+      await loadData(searchQuery);
+      onRefreshServer();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ogiltig backupfil.');
+    } finally {
+      setRestoring(false);
+    }
+  };
 
   useEffect(() => {
     void loadData();
@@ -111,6 +242,7 @@ export function ServerSqliteTab({
       setNewKey('');
       setNewVal('');
       onNotify(`Sparade "${data.item.namespace}/${data.item.key}" i SQLite.`);
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       await loadData(searchQuery);
       onRefreshServer();
     } catch (err) {
@@ -131,6 +263,7 @@ export function ServerSqliteTab({
         throw new Error(d.error || 'Kunde inte ta bort posten.');
       }
       onNotify(`Tog bort "${item.namespace}/${item.key}".`);
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       await loadData(searchQuery);
       onRefreshServer();
     } catch (err) {
@@ -222,6 +355,95 @@ export function ServerSqliteTab({
               </div>
             </div>
           ))}
+        </div>
+      </div>
+
+      {/* Persistent Cloud Storage & Full Backup / Restore */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Cloud className="w-4 h-4 text-[#1D4ED8]" />
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                Automatisk molnlagring &amp; backup (ingen disk behövs)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-600">
+              {isSignedIn
+                ? cloudMeta?.updatedAt
+                  ? `Synkad i molnet: ${new Date(cloudMeta.updatedAt).toLocaleString('sv-SE')}`
+                  : 'Aktiv — allt sparas automatiskt i ditt Firebase-konto så inget försvinner vid omstart.'
+                : storageInfo?.storageLabel || 'Kontrollerar lagringsstatus...'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isSignedIn ? (
+              <>
+                <button
+                  type="button"
+                  disabled={cloudSaving}
+                  onClick={() => void handleSaveCloudNow()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-md cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  {cloudSaving ? 'Sparar...' : 'Spara i molnet nu'}
+                </button>
+                <button
+                  type="button"
+                  disabled={cloudRestoring}
+                  onClick={() => void handleRestoreCloudNow()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${cloudRestoring ? 'animate-spin' : ''}`} />
+                  {cloudRestoring ? 'Återställer...' : 'Återställ från molnet'}
+                </button>
+              </>
+            ) : onSignIn ? (
+              <button
+                type="button"
+                onClick={() => void onSignIn().catch(() => {})}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                Logga in för automatisk molnlagring
+              </button>
+            ) : null}
+            <a
+              href="/api/server/backup/export"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Ladda ner JSON
+            </a>
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              {restoring ? 'Återställer...' : 'Importera JSON'}
+              <input
+                type="file"
+                accept="application/json,.json"
+                disabled={restoring}
+                onChange={(e) => void handleRestoreBackup(e)}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+        <div className="px-5 py-4 space-y-2 text-xs text-slate-600">
+          {storageInfo && (
+            <div className="flex flex-wrap gap-x-5 gap-y-1 text-slate-700 font-medium">
+              <span>{storageInfo.counts.sites} sidor</span>
+              <span>{storageInfo.counts.monitors} 24/7-övervakningar</span>
+              <span>{storageInfo.counts.tunnels} tunnlar</span>
+              <span>{storageInfo.counts.localhostRooms} localhost-rum</span>
+              <span>{storageInfo.counts.sqliteItems} SQLite-poster</span>
+            </div>
+          )}
+          <p>
+            Du behöver <strong>ingen Persistent Disk</strong> på Render. När du är inloggad sparas
+            alla sidor, tunnlar, 24/7-övervakningar, localhost-rum (med hashade agentnycklar — inga
+            hemliga lösenord) och SQLite-poster automatiskt i ditt privata Firebase-konto och
+            återställs direkt efter varje omstart eller omdeploy.
+          </p>
         </div>
       </div>
 

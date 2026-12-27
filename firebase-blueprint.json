@@ -124,12 +124,69 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ServerBackup": {
+      "title": "ServerBackup",
+      "description": "Owner-only automatic cloud backup of NordVärd server state (24/7 monitors, tunnel routes, localhost hotel rooms with hashed tokens, SQLite items, and local site records) so Render Free restarts never lose data.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this server backup.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "number",
+          "description": "Schema version of the backup payload (currently 1)."
+        },
+        "counts": {
+          "type": "object",
+          "description": "Item counts for quick display without parsing large lists."
+        },
+        "hosting247": {
+          "type": "object",
+          "description": "Map containing monitors and tunnels arrays."
+        },
+        "localhostHotel": {
+          "type": "array",
+          "description": "Localhost hotel room definitions including SHA-256 hashed agent tokens and linked tunnels/monitors (never plaintext secrets)."
+        },
+        "sqliteItems": {
+          "type": "array",
+          "description": "Key-value records exported from the built-in SQLite database."
+        },
+        "sites": {
+          "type": "array",
+          "description": "Local server site records that fit within Firestore document size limits."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cloud backup was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "version",
+        "counts",
+        "hosting247",
+        "localhostHotel",
+        "sqliteItems",
+        "sites",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/sites/{slug}": {
       "schema": { "$ref": "#/entities/Site" },
       "description": "Stores permanently hosted websites published via NordVärd, keyed by URL slug."
+    },
+    "/server_backups/{uid}": {
+      "schema": { "$ref": "#/entities/ServerBackup" },
+      "description": "Stores each verified user's automatic cloud backup of server configuration and data so ephemeral hosting restarts never lose data."
     }
   }
 }

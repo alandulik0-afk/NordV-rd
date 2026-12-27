@@ -41,6 +41,7 @@ interface TunnelHostingViewProps {
   sites: HostedSite[];
   initialSubTab?: HostingSubTab;
   onNotify: (message: string) => void;
+  userId?: string | null;
   isSignedIn: boolean;
   onSignIn: () => Promise<unknown>;
 }
@@ -108,6 +109,7 @@ export function TunnelHostingView({
   sites,
   initialSubTab = 'always-on',
   onNotify,
+  userId = null,
   isSignedIn,
   onSignIn,
 }: TunnelHostingViewProps) {
@@ -194,7 +196,14 @@ export function TunnelHostingView({
     const timer = window.setInterval(() => {
       void loadState();
     }, 30_000);
-    return () => window.clearInterval(timer);
+    const onCloudRestored = () => {
+      void loadState();
+    };
+    window.addEventListener('nordvard:cloud-restored', onCloudRestored);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('nordvard:cloud-restored', onCloudRestored);
+    };
   }, [loadState]);
 
   const copyText = async (text: string, id: string, toastMsg = 'Kopierat till urklipp.') => {
@@ -252,6 +261,7 @@ export function TunnelHostingView({
         if (res.ok) {
           updateOptOut(site.slug, true);
           setMonitors((prev) => prev.filter((m) => m.id !== existing.id));
+          window.dispatchEvent(new Event('nordvard:server-changed'));
           onNotify(`24/7 stängdes av för "${site.title}".`);
         }
       } else {
@@ -269,6 +279,7 @@ export function TunnelHostingView({
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Kunde inte aktivera 24/7.');
         setMonitors((prev) => [data.monitor, ...prev]);
+        window.dispatchEvent(new Event('nordvard:server-changed'));
         onNotify(`24/7 aktiverades för "${site.title}".`);
       }
     } catch (err) {
@@ -287,6 +298,7 @@ export function TunnelHostingView({
     if (res.ok) {
       const data = await res.json();
       setMonitors((prev) => prev.map((m) => (m.id === monitor.id ? data.monitor : m)));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Intervall uppdaterat till var ${intervalMinutes}:e minut.`);
     }
   };
@@ -324,6 +336,7 @@ export function TunnelHostingView({
       setMonitorName('');
       setMonitorUrl('');
       setShowAddMonitor(false);
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`24/7-övervakning startad för "${data.monitor.name}".`);
     } catch (err) {
       setMonitorError(err instanceof Error ? err.message : 'Något gick fel.');
@@ -360,6 +373,7 @@ export function TunnelHostingView({
     if (res.ok) {
       const data = await res.json();
       setMonitors((prev) => prev.map((m) => (m.id === monitor.id ? data.monitor : m)));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(data.monitor.enabled ? 'Övervakning återupptagen.' : 'Övervakning pausad.');
     }
   };
@@ -368,6 +382,7 @@ export function TunnelHostingView({
     const res = await fetch(`/api/monitors/${id}`, { method: 'DELETE' });
     if (res.ok) {
       setMonitors((prev) => prev.filter((m) => m.id !== id));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify('24/7-övervakningen togs bort.');
     }
   };
@@ -398,6 +413,7 @@ export function TunnelHostingView({
       setTunnelDesc('');
       setTunnelPrivate(false);
       setShowAddTunnel(false);
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Tunnel skapad på /t/${data.tunnel.slug}.`);
     } catch (err) {
       setTunnelError(err instanceof Error ? err.message : 'Något gick fel.');
@@ -415,6 +431,7 @@ export function TunnelHostingView({
     if (res.ok) {
       const data = await res.json();
       setTunnels((prev) => prev.map((t) => (t.slug === tunnel.slug ? data.tunnel : t)));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(data.tunnel.enabled ? `Tunnel /t/${tunnel.slug} aktiverad.` : `Tunnel /t/${tunnel.slug} pausad.`);
     }
   };
@@ -428,6 +445,7 @@ export function TunnelHostingView({
     if (res.ok) {
       const data = await res.json();
       setTunnels((prev) => prev.map((t) => (t.slug === tunnel.slug ? data.tunnel : t)));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify('Ny åtkomstnyckel skapad för tunneln.');
     }
   };
@@ -436,6 +454,7 @@ export function TunnelHostingView({
     const res = await fetch(`/api/tunnels/${slug}`, { method: 'DELETE' });
     if (res.ok) {
       setTunnels((prev) => prev.filter((t) => t.slug !== slug));
+      window.dispatchEvent(new Event('nordvard:server-changed'));
       onNotify(`Tunneln /t/${slug} togs bort.`);
     }
   };
@@ -1664,6 +1683,9 @@ GITHUB_CLIENT_SECRET=""`;
           serverInfo={serverInfo}
           onNotify={onNotify}
           onRefreshServer={() => void loadState()}
+          userId={userId}
+          isSignedIn={isSignedIn}
+          onSignIn={onSignIn}
         />
       )}
     </div>

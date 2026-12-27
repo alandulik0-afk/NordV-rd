@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import type { User } from 'firebase/auth';
 import { auth, formatFirebaseAuthError, googleProvider } from './lib/firebase';
@@ -7,6 +7,10 @@ import {
   listUserSites,
   updateCloudSite,
 } from './lib/sitesStore';
+import {
+  restoreServerBackupFromCloud,
+  saveServerBackupToCloud,
+} from './lib/cloudBackup';
 import { Header } from './components/Header';
 import { OverviewView } from './components/OverviewView';
 import { SitesView } from './components/SitesView';
@@ -177,6 +181,83 @@ function WorkspaceApp() {
       void fetchMonitors();
     }
   }, [activeTab, fetchMonitors]);
+
+  // Automatic Firestore cloud backup & restore (no Persistent Disk required on Render Free)
+  const restoredForUidRef = useRef<string | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      restoredForUidRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const uid = user.uid;
+
+    const runSync = async () => {
+      // Always restore from Firestore FIRST so an empty restarted Render server never overwrites saved data.
+      if (restoredForUidRef.current !== uid) {
+        try {
+          const result = await restoreServerBackupFromCloud(uid);
+          if (cancelled) return;
+          restoredForUidRef.current = uid;
+          const r = result.restored;
+          const totalRestored =
+            r.sites + r.monitors + r.tunnels + r.localhostRooms + r.sqliteItems;
+          if (result.found && totalRestored > 0) {
+            void fetchMonitors();
+            void loadSites(user);
+            window.dispatchEvent(new Event('nordvard:cloud-restored'));
+          }
+        } catch {
+          // Wait for next attempt rather than risking an empty overwrite
+          return;
+        }
+      }
+
+      if (cancelled) return;
+      try {
+        await saveServerBackupToCloud(uid);
+      } catch {
+        // non-fatal background sync
+      }
+    };
+
+    void runSync();
+
+    const interval = window.setInterval(() => {
+      if (restoredForUidRef.current === uid) {
+        void saveServerBackupToCloud(uid).catch(() => {});
+      }
+    }, 90_000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden' && restoredForUidRef.current === uid) {
+        void saveServerBackupToCloud(uid).catch(() => {});
+      }
+    };
+
+    const handleServerChanged = () => {
+      if (restoredForUidRef.current !== uid) return;
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        void saveServerBackupToCloud(uid).catch(() => {});
+      }, 2500);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('nordvard:server-changed', handleServerChanged);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('nordvard:server-changed', handleServerChanged);
+    };
+  }, [authReady, user, fetchMonitors, loadSites]);
 
   // Automatically enable 24/7 hosting for all sites by default (respecting explicit opt-outs)
   useEffect(() => {
@@ -534,6 +615,7 @@ function WorkspaceApp() {
             sites={sites}
             initialSubTab={hostingSubTab}
             onNotify={showToast}
+            userId={user?.uid ?? null}
             isSignedIn={Boolean(user)}
             onSignIn={handleSignIn}
           />
