@@ -383,6 +383,7 @@ function WorkspaceApp() {
             repoUrl: site.githubRepo,
             branch: site.githubBranch || undefined,
             filePath: site.githubPath || undefined,
+            slug: site.slug,
           }),
         });
         const data = await res.json();

@@ -17,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  Server,
   Shield,
   Smartphone,
   Terminal,
@@ -32,8 +33,9 @@ import type {
 import { ServerSqliteTab } from './ServerSqliteTab';
 import { CloudflareTokenConnector } from './CloudflareTokenConnector';
 import { ServiceStartCommands } from './ServiceStartCommands';
+import { LocalhostHotelPanel } from './LocalhostHotelPanel';
 
-export type HostingSubTab = 'always-on' | 'tunnels' | 'vpn' | 'server';
+export type HostingSubTab = 'always-on' | 'tunnels' | 'localhost' | 'vpn' | 'server';
 
 interface TunnelHostingViewProps {
   sites: HostedSite[];
@@ -617,6 +619,7 @@ GITHUB_CLIENT_SECRET=""`;
           [
             { id: 'always-on', label: '24/7 Webbhotell', icon: Activity },
             { id: 'tunnels', label: 'Tunnelhotell', icon: Terminal },
+            { id: 'localhost', label: 'Localhost-hotell', icon: Server },
             { id: 'vpn', label: 'Website VPN', icon: Shield },
             { id: 'server', label: 'Server & SQLite', icon: Database },
           ] as const
@@ -1650,6 +1653,10 @@ GITHUB_CLIENT_SECRET=""`;
             </div>
           )}
         </div>
+      )}
+      {/* ── SUB-TAB 3b: Localhost-hotell ────────────────────────────────────── */}
+      {subTab === 'localhost' && (
+        <LocalhostHotelPanel appOrigin={appOrigin} onNotify={onNotify} />
       )}
       {/* ── SUB-TAB 4: Server & SQLite ──────────────────────────────────────── */}
       {subTab === 'server' && (

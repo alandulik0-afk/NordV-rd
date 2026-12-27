@@ -6,7 +6,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,
-  { experimentalForceLongPolling: true },
+  { experimentalAutoDetectLongPolling: true },
   firebaseConfig.firestoreDatabaseId
 );
 export const auth = getAuth(app);
@@ -100,6 +100,9 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (typeof window !== 'undefined' && /^\/s\//.test(window.location.pathname)) {
+    return;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -108,4 +111,4 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+void testConnection();

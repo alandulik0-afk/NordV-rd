@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Code2,
+  Copy,
   Film,
   GitBranch,
   Link2,
@@ -9,6 +10,7 @@ import {
   LogIn,
   Monitor,
   Smartphone,
+  Terminal,
   Upload,
   Wand2,
   X,
@@ -74,6 +76,19 @@ function slugify(value: string): string {
     .slice(0, 62);
 }
 
+function parseLocalhostPort(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d{1,5}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+  }
+  const m = trimmed.match(/^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?:\/.*)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+}
+
 const CATEGORIES: SiteCategory[] = ['Portfölj', 'Restaurang', 'Företag', 'Produkt', 'Övrigt'];
 
 export function SiteBuilderModal({
@@ -115,13 +130,23 @@ export function SiteBuilderModal({
   const [githubHtmlFiles, setGithubHtmlFiles] = useState<string[]>([]);
   const [githubSelectedFile, setGithubSelectedFile] = useState(initialSite?.githubPath || '');
   const [githubImportedFiles, setGithubImportedFiles] = useState<string[]>([]);
+  const [importedAssetSlug, setImportedAssetSlug] = useState<string | null>(null);
   const [isImportingGithub, setIsImportingGithub] = useState(false);
   const [importingRepoName, setImportingRepoName] = useState<string | null>(null);
 
-  // Live URL import state
+  // Live URL / localhost:PORT import state
   const [urlInput, setUrlInput] = useState(
     initialSite?.sourceType === 'url' ? initialSite.sourceUrl || '' : ''
   );
+  const [localPortInput, setLocalPortInput] = useState(() => {
+    if (initialSite?.sourceType === 'url' && initialSite.sourceUrl) {
+      const p = parseLocalhostPort(initialSite.sourceUrl);
+      return p ? String(p) : '3000';
+    }
+    return '3000';
+  });
+  const [localhostActivePort, setLocalhostActivePort] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [urlImportedAssets, setUrlImportedAssets] = useState<string[]>([]);
   const [isImportingUrl, setIsImportingUrl] = useState(false);
 
@@ -318,6 +343,7 @@ export function SiteBuilderModal({
           repoUrl: repoToFetch,
           branch: branchToFetch || undefined,
           filePath: overrideFile || undefined,
+          slug: (isEditing ? initialSite?.slug : slugTouched ? slugify(slug) : undefined) || undefined,
         }),
       });
       const data = await res.json();
@@ -335,13 +361,19 @@ export function SiteBuilderModal({
       setGithubHtmlFiles(Array.isArray(data.htmlFiles) ? data.htmlFiles : []);
       setGithubSelectedFile(data.selectedFile || '');
       setGithubImportedFiles(Array.isArray(data.importedFiles) ? data.importedFiles : []);
+      setImportedAssetSlug(typeof data.assetSlug === 'string' ? data.assetSlug : null);
       setSourceType('github');
       setConnectedGithubRepo(`${data.owner}/${data.repo}`);
       setConnectedGithubBranch(data.branch || '');
       setConnectedGithubPath(data.selectedFile || '');
       setConnectedSourceUrl(`https://github.com/${data.owner}/${data.repo}`);
+      const importWarnings: string[] = Array.isArray(data.warnings)
+        ? data.warnings.filter((w: unknown): w is string => typeof w === 'string' && w.trim().length > 0)
+        : [];
       setNotice(
-        `Kopplade ${data.owner}/${data.repo} (${data.branch}). Granska och klicka på Publicera i molnet — sedan kan du synka ändringar med ett klick.`
+        importWarnings.length > 0
+          ? `Kopplade ${data.owner}/${data.repo} (${data.branch}). Obs: ${importWarnings.join(' ')}`
+          : `Kopplade ${data.owner}/${data.repo} (${data.branch}). Granska och klicka på Publicera i molnet — sedan kan du synka ändringar med ett klick.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'GitHub-importen misslyckades.');
@@ -351,11 +383,113 @@ export function SiteBuilderModal({
     }
   };
 
-  const handleUrlImport = async () => {
-    if (!urlInput.trim()) {
-      setError('Ange adressen till webbsidan du vill koppla, t.ex. https://exempel.se.');
+  const copyHelperCmd = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setNotice('Kommando kopierat till urklipp.');
+      window.setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1800);
+    } catch {
+      setError('Kunde inte kopiera automatiskt.');
+    }
+  };
+
+  const applyLocalhostPortImport = async (targetPort: number) => {
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      setError('Ange en giltig port mellan 1 och 65535.');
       return;
     }
+    setError(null);
+    setNotice(null);
+    setIsImportingUrl(true);
+    setLocalPortInput(String(targetPort));
+    setUrlInput(`http://localhost:${targetPort}`);
+    setLocalhostActivePort(targetPort);
+
+    const nextSlug = slugify(slug || title || `localhost-${targetPort}`);
+    if (!isEditing && !slugTouched && !slug) {
+      setSlug(nextSlug);
+    }
+    if (!title.trim()) {
+      setTitle(`Localhost ${targetPort}`);
+    }
+    setSourceType('url');
+    setConnectedSourceUrl(`http://localhost:${targetPort}`);
+    setConnectedGithubRepo('');
+    setConnectedGithubBranch('');
+    setConnectedGithubPath('');
+
+    // First try a direct browser fetch (works when local server permits CORS on http)
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 3000);
+      const localRes = await fetch(`http://localhost:${targetPort}/`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      const text = await localRes.text();
+      if (localRes.ok && text.trim()) {
+        const titleMatch = text.match(/<title[^>]*>([^<]+)<\/title>/i);
+        const extractedTitle = titleMatch?.[1]?.trim();
+        setHtml(text);
+        if (extractedTitle && !title.trim()) {
+          setTitle(extractedTitle.slice(0, 80));
+        }
+        setNotice(
+          `Hämtade sidan direkt från localhost:${targetPort}! Klicka på "${user ? 'Publicera i molnet' : 'Hosta direkt'}" för att lägga ut den.`
+        );
+        setIsImportingUrl(false);
+        return;
+      }
+    } catch {
+      // Expected on HTTPS pages or when localhost blocks CORS — show one-line push & tunnel options
+    } finally {
+      setIsImportingUrl(false);
+    }
+
+    // Populate a clean starter HTML so one-click publish works immediately if desired
+    const safeTitle = (title.trim() || `Localhost:${targetPort}`).replace(/[<>&"]/g, '');
+    setHtml(`<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #F8F9FA; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .card { max-width: 560px; width: 100%; background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 36px; }
+    .port { font-family: ui-monospace, monospace; font-size: 13px; color: #1D4ED8; font-weight: 600; margin-bottom: 10px; }
+    h1 { font-size: 28px; margin-bottom: 10px; letter-spacing: -0.02em; }
+    p { color: #475569; font-size: 15px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="port">localhost:${targetPort}</div>
+    <h1>${safeTitle}</h1>
+    <p>Den här molnsidan är kopplad till port ${targetPort}. Kör publiceringskommandot i NordVärd för att skicka upp din lokala HTML direkt, eller starta en Cloudflare Tunnel mot http://localhost:${targetPort}.</p>
+  </div>
+</body>
+</html>`);
+    setNotice(
+      `Localhost:${targetPort} är redo! Webbläsaren blockerade direkt hämtning (CORS/HTTPS) — använd 1-radskommandot nedan för att skicka upp hela sidan direkt till molnet.`
+    );
+  };
+
+  const handleUrlImport = async () => {
+    const raw = urlInput.trim();
+    if (!raw) {
+      setError('Ange en webbadress (t.ex. https://exempel.se) eller localhost:PORT (t.ex. localhost:5173).');
+      return;
+    }
+    const localPort = parseLocalhostPort(raw);
+    if (localPort !== null) {
+      await applyLocalhostPortImport(localPort);
+      return;
+    }
+    setLocalhostActivePort(null);
     setError(null);
     setNotice(null);
     setIsImportingUrl(true);
@@ -363,7 +497,7 @@ export function SiteBuilderModal({
       const res = await fetch('/api/site/import-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: urlInput.trim() }),
+        body: JSON.stringify({ url: raw }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -376,7 +510,7 @@ export function SiteBuilderModal({
       }
       if (data.description) setDescription(data.description);
       setSourceType('url');
-      setConnectedSourceUrl(data.sourceUrl || urlInput.trim());
+      setConnectedSourceUrl(data.sourceUrl || raw);
       setConnectedGithubRepo('');
       setConnectedGithubBranch('');
       setConnectedGithubPath('');
@@ -414,6 +548,11 @@ export function SiteBuilderModal({
         ...(connectedGithubPath ? { githubPath: connectedGithubPath } : {}),
       };
 
+      const shouldCopyAssets = Boolean(importedAssetSlug && importedAssetSlug !== cleanSlug);
+      const finalHtml = shouldCopyAssets && importedAssetSlug
+        ? html.split(`/s/${importedAssetSlug}/`).join(`/s/${cleanSlug}/`)
+        : html;
+
       if (!user || forceServerHost) {
         const res = await fetch('/api/sites', {
           method: 'POST',
@@ -423,8 +562,11 @@ export function SiteBuilderModal({
             title: cleanTitle,
             description: description.trim(),
             category,
-            html,
+            html: finalHtml,
             thumbnailUrl,
+            ...(shouldCopyAssets && importedAssetSlug
+              ? { copyAssetsFromSlug: importedAssetSlug }
+              : {}),
             ...(user ? { ownerId: user.uid } : {}),
             ...connectionPatch,
           }),
@@ -451,12 +593,30 @@ export function SiteBuilderModal({
         return;
       }
 
+      const cloudTargetSlug = isEditing && initialSite ? initialSite.slug : cleanSlug;
+      const shouldCopyCloudAssets = Boolean(
+        importedAssetSlug && importedAssetSlug !== cloudTargetSlug
+      );
+      if (shouldCopyCloudAssets && importedAssetSlug) {
+        await fetch(`/api/sites/${encodeURIComponent(cloudTargetSlug)}/assets/copy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fromSlug: importedAssetSlug }),
+        }).catch(() => {
+          // Non-fatal if asset copy fails
+        });
+      }
+
       if (isEditing && initialSite) {
+        const editHtml =
+          importedAssetSlug && importedAssetSlug !== initialSite.slug
+            ? html.split(`/s/${importedAssetSlug}/`).join(`/s/${initialSite.slug}/`)
+            : html;
         await updateCloudSite(initialSite.slug, {
           title: cleanTitle,
           description: description.trim(),
           category,
-          html,
+          html: editHtml,
           ...connectionPatch,
         });
         onSaved({
@@ -464,7 +624,7 @@ export function SiteBuilderModal({
           title: cleanTitle,
           description: description.trim(),
           category,
-          html,
+          html: editHtml,
           ...connectionPatch,
           updatedAt: new Date().toISOString(),
         });
@@ -474,7 +634,7 @@ export function SiteBuilderModal({
           title: cleanTitle,
           description: description.trim(),
           category,
-          html,
+          html: finalHtml,
           thumbnailUrl,
           isPublic: true,
           ...connectionPatch,
@@ -663,21 +823,59 @@ export function SiteBuilderModal({
               <div className="space-y-4">
                 <div>
                   <label className="block text-sm font-medium text-slate-900 mb-1.5">
-                    Koppla befintlig webbsida till NordVärd
+                    Koppla webbsida eller localhost:PORT till molnet
                   </label>
                   <p className="text-xs text-slate-600 mb-3 leading-relaxed">
-                    Klistra in adressen till en publik webbsida. NordVärd hämtar sidans HTML,
-                    bakar in stilmallar, länkar om bilder och sparar kopplingen så sidan hostas
-                    direkt under <span className="font-mono text-slate-800">/s/ditt-namn</span> och
-                    kan synkas igen när du vill.
+                    Klistra in en publik adress (<strong>https://exempel.se</strong>) eller din
+                    lokala adress (<strong>localhost:PORT</strong>) så kan du publicera sidan under{' '}
+                    <span className="font-mono text-slate-800">/s/ditt-namn</span>.
                   </p>
                   <input
                     type="text"
                     value={urlInput}
                     onChange={(e) => setUrlInput(e.target.value)}
-                    placeholder="https://exempel.se"
+                    placeholder="https://exempel.se eller localhost:5173"
                     className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-md font-mono text-slate-900 placeholder:text-slate-400 placeholder:font-sans focus:outline-none focus:border-[#1D4ED8]"
                   />
+                </div>
+
+                {/* Quick localhost:PORT picker */}
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                  <div className="text-xs font-medium text-slate-800 flex items-center gap-1.5">
+                    <Terminal className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                    Publicera direkt från localhost:PORT
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 flex items-center border border-slate-300 rounded-md bg-white overflow-hidden focus-within:border-[#1D4ED8]">
+                      <span className="px-2.5 py-1.5 text-xs font-mono text-slate-500 bg-slate-50 border-r border-slate-200 whitespace-nowrap">
+                        localhost:
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={localPortInput}
+                        onChange={(e) => setLocalPortInput(e.target.value)}
+                        placeholder="3000"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isImportingUrl}
+                      onClick={() => {
+                        const parsed = parseLocalhostPort(localPortInput);
+                        if (parsed === null) {
+                          setError('Ange en giltig port mellan 1 och 65535.');
+                          return;
+                        }
+                        void applyLocalhostPortImport(parsed);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                    >
+                      Använd port
+                    </button>
+                  </div>
                 </div>
 
                 <button
@@ -689,7 +887,7 @@ export function SiteBuilderModal({
                   {isImportingUrl ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      Hämtar och kopplar webbsidan...
+                      Hämtar och kopplar...
                     </>
                   ) : (
                     <>
@@ -698,6 +896,61 @@ export function SiteBuilderModal({
                     </>
                   )}
                 </button>
+
+                {localhostActivePort !== null && (() => {
+                  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                  const targetSlug = slugify(slug || title || `localhost-${localhostActivePort}`);
+                  const targetTitle = (title.trim() || `Localhost ${localhostActivePort}`).replace(/['"]/g, '');
+                  const pushCmd = `curl -fsS http://localhost:${localhostActivePort} | node -e "const h=require('fs').readFileSync(0,'utf8');fetch('${origin}/api/sites',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:'${targetSlug}',title:'${targetTitle}',category:'${category}',html:h})}).then(r=>r.json()).then(console.log)"`;
+                  const tunnelCmd = `cloudflared tunnel --url http://localhost:${localhostActivePort}`;
+                  return (
+                    <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-3">
+                      <div className="text-xs font-semibold text-blue-950">
+                        Publicera localhost:{localhostActivePort} i molnet (valfri port)
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                          <span>1. Skicka upp sidan direkt till /s/{targetSlug}:</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyHelperCmd(pushCmd, 'push-local')}
+                            className="inline-flex items-center gap-1 text-[#1D4ED8] font-medium hover:underline cursor-pointer"
+                          >
+                            {copiedKey === 'push-local' ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            Kopiera
+                          </button>
+                        </div>
+                        <code className="block text-[10px] font-mono bg-slate-900 text-slate-100 rounded p-2 break-all">
+                          {pushCmd}
+                        </code>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                          <span>2. Eller exponera hela live-appen med tunnel:</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyHelperCmd(tunnelCmd, 'tunnel-local')}
+                            className="inline-flex items-center gap-1 text-[#1D4ED8] font-medium hover:underline cursor-pointer"
+                          >
+                            {copiedKey === 'tunnel-local' ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            Kopiera
+                          </button>
+                        </div>
+                        <code className="block text-[10px] font-mono bg-slate-900 text-slate-100 rounded p-2 break-all">
+                          {tunnelCmd}
+                        </code>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {urlImportedAssets.length > 0 && (
                   <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
@@ -1113,7 +1366,16 @@ export function SiteBuilderModal({
               >
                 <iframe
                   title="Direktvisning av webbsida"
-                  srcDoc={html}
+                  srcDoc={
+                    typeof window !== 'undefined' &&
+                    /["']\/s\/[a-z0-9-]+\//i.test(html) &&
+                    !/<base\b/i.test(html)
+                      ? html.replace(
+                          /<head([^>]*)>/i,
+                          `<head$1><base href="${window.location.origin}/">`
+                        )
+                      : html
+                  }
                   sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
                   referrerPolicy="no-referrer"
                   className="w-full h-full border-0 bg-white"

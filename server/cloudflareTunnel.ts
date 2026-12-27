@@ -9,6 +9,8 @@ const TOKEN_RE = /^[A-Za-z0-9._=-]{20,1024}$/;
 const CF_SESSION_COOKIE = 'cf_user_session';
 const CF_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CF_MAX_SESSIONS = 2000;
+const CF_ACCOUNT_CACHE_TTL_MS = 20_000;
+const CF_ACCOUNT_CACHE_MAX = 200;
 
 interface CfUserSession {
   token: string;
@@ -16,10 +18,70 @@ interface CfUserSession {
   expiresAt: number;
 }
 
+interface CfAccountCacheEntry {
+  expiresAt: number;
+  accounts: Array<{ id: string; name: string }>;
+  tunnels: Array<{
+    id: string;
+    accountId: string;
+    accountName: string;
+    name: string;
+    status: string;
+    connections: number;
+    createdAt: string | null;
+  }>;
+}
+
 const cfGlobal = globalThis as typeof globalThis & {
   __nordvardCfSessions?: Map<string, CfUserSession>;
+  __nordvardCfAccountCache?: Map<string, CfAccountCacheEntry>;
 };
 const cfSessions = (cfGlobal.__nordvardCfSessions ??= new Map());
+const cfAccountCache = (cfGlobal.__nordvardCfAccountCache ??= new Map());
+
+function makeCfCacheKey(token: string, envAccountId?: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${token}:${envAccountId || ''}`)
+    .digest('hex');
+}
+
+function getCachedAccount(token: string, envAccountId?: string): CfAccountCacheEntry | null {
+  const key = makeCfCacheKey(token, envAccountId);
+  const entry = cfAccountCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cfAccountCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedAccount(
+  token: string,
+  envAccountId: string | undefined,
+  accounts: CfAccountCacheEntry['accounts'],
+  tunnels: CfAccountCacheEntry['tunnels']
+): void {
+  const now = Date.now();
+  for (const [k, v] of cfAccountCache.entries()) {
+    if (v.expiresAt <= now) cfAccountCache.delete(k);
+  }
+  while (cfAccountCache.size >= CF_ACCOUNT_CACHE_MAX) {
+    const oldest = cfAccountCache.keys().next().value;
+    if (!oldest) break;
+    cfAccountCache.delete(oldest);
+  }
+  cfAccountCache.set(makeCfCacheKey(token, envAccountId), {
+    expiresAt: now + CF_ACCOUNT_CACHE_TTL_MS,
+    accounts,
+    tunnels,
+  });
+}
+
+function invalidateCachedAccount(token: string, envAccountId?: string): void {
+  cfAccountCache.delete(makeCfCacheKey(token, envAccountId));
+}
 
 interface SavedTunnelConfig {
   token: string;
@@ -457,6 +519,7 @@ export function registerCloudflareTunnelRoutes(
         expiresAt: now + CF_SESSION_TTL_MS,
       });
       setCfSessionCookie(req, res, sid);
+      setCachedAccount(rawToken, undefined, loaded.accounts, loaded.tunnels);
       onEvent?.('cloudflare_user_login', `Cloudflare-session skapad (${loaded.accounts[0]?.name || 'konto'})`);
 
       res.json({
@@ -503,6 +566,24 @@ export function registerCloudflareTunnelRoutes(
     try {
       const envAccountId =
         authMode === 'server_default' ? (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() : undefined;
+      const forceRefresh = req.query.refresh === '1';
+
+      if (!forceRefresh) {
+        const cached = getCachedAccount(apiToken, envAccountId);
+        if (cached) {
+          res.json({
+            connected: true,
+            authConfigured: true,
+            authMode,
+            cliLoggedIn,
+            cloudflaredInstalled,
+            accounts: cached.accounts,
+            tunnels: cached.tunnels,
+          });
+          return;
+        }
+      }
+
       const loaded = await fetchAccountTunnels(apiToken, envAccountId);
       if (!loaded.ok) {
         res.status(loaded.status === 401 || loaded.status === 403 ? 401 : 502).json({
@@ -519,6 +600,7 @@ export function registerCloudflareTunnelRoutes(
         return;
       }
 
+      setCachedAccount(apiToken, envAccountId, loaded.accounts, loaded.tunnels);
       res.json({
         connected: true,
         authConfigured: true,
@@ -638,6 +720,9 @@ export function registerCloudflareTunnelRoutes(
         return;
       }
       const r = (created.data.result || {}) as Record<string, unknown>;
+      const envAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+      invalidateCachedAccount(apiToken, undefined);
+      if (envAccountId) invalidateCachedAccount(apiToken, envAccountId);
       onEvent?.('cloudflare_tunnel_created', `Skapade fjärrtunnel "${cleanName}"`);
       res.status(201).json({
         ok: true,
@@ -840,6 +925,9 @@ export function registerCloudflareTunnelRoutes(
         });
         return;
       }
+      const envAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+      invalidateCachedAccount(apiToken, undefined);
+      if (envAccountId) invalidateCachedAccount(apiToken, envAccountId);
       onEvent?.('cloudflare_tunnel_deleted', `Tog bort fjärrtunnel ${tunnelId}`);
       res.json({ ok: true, deleted: tunnelId });
     } catch (err) {

@@ -131,7 +131,16 @@ export function SitePreviewModal({
           >
             <iframe
               title={`Förhandsgranskning: ${title}`}
-              srcDoc={html}
+              srcDoc={
+                typeof window !== 'undefined' &&
+                /["']\/s\/[a-z0-9-]+\//i.test(html) &&
+                !/<base\b/i.test(html)
+                  ? html.replace(
+                      /<head([^>]*)>/i,
+                      `<head$1><base href="${window.location.origin}/">`
+                    )
+                  : html
+              }
               sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox"
               referrerPolicy="no-referrer"
               className="w-full h-full border-0 bg-white"

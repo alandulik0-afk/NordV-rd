@@ -29,6 +29,7 @@ import { registerHosting247Routes } from './server/hosting247.ts';
 import { registerWebVpnRoutes } from './server/webVpn.ts';
 import { createSqliteStore, registerSqliteRoutes } from './server/sqliteStore.ts';
 import { registerCloudflareTunnelRoutes } from './server/cloudflareTunnel.ts';
+import { registerLocalhostHotelRoutes } from './server/localhostHotel.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -36,10 +37,158 @@ const isProduction = process.env.NODE_ENV === 'production';
 // Data storage anchored inside workspace ./data with strict boundary checks
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const VIDEOS_DIR = path.resolve(DATA_DIR, 'videos');
+const SITE_ASSETS_DIR = path.resolve(DATA_DIR, 'site-assets');
 const SITES_FILE = path.resolve(DATA_DIR, 'sites.json');
 const VIDEOS_FILE = path.resolve(DATA_DIR, 'videos.json');
 
 fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+fs.mkdirSync(SITE_ASSETS_DIR, { recursive: true });
+
+const MAX_SITE_ASSET_BYTES = 2 * 1024 * 1024;
+const MAX_SITE_ASSETS_PER_IMPORT = 40;
+const SITE_ASSET_MIME_TYPES: Record<string, string> = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+};
+
+function normalizeAssetRelPath(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  const stripped = decoded.split('#')[0].split('?')[0].replace(/\\/g, '/').trim();
+  if (!stripped || stripped.includes('\0')) return null;
+  const rel = path.posix.normalize(stripped.replace(/^\/+/, ''));
+  if (!rel || rel === '.' || rel.startsWith('..') || rel.includes('/../') || rel.endsWith('/..')) {
+    return null;
+  }
+  const segments = rel.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
+    return null;
+  }
+  return rel;
+}
+
+function getSiteAssetExtMime(relPath: string): string | null {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  return SITE_ASSET_MIME_TYPES[ext] || null;
+}
+
+function getSiteAssetDir(slug: string): string | null {
+  if (!VALID_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) return null;
+  const dir = path.resolve(SITE_ASSETS_DIR, slug);
+  return isSafeResolvedPath(SITE_ASSETS_DIR, dir) ? dir : null;
+}
+
+function resolveSiteAssetFile(slug: string, rawRel: string): { filePath: string; relPath: string; mime: string } | null {
+  const dir = getSiteAssetDir(slug);
+  const relPath = normalizeAssetRelPath(rawRel);
+  if (!dir || !relPath) return null;
+  const mime = getSiteAssetExtMime(relPath);
+  if (!mime) return null;
+  const filePath = path.resolve(dir, relPath);
+  if (!isSafeResolvedPath(dir, filePath)) return null;
+  return { filePath, relPath, mime };
+}
+
+function hasSiteAsset(slug: string, rawRel: string): boolean {
+  const target = resolveSiteAssetFile(slug, rawRel);
+  if (!target) return false;
+  try {
+    return fs.statSync(target.filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function saveSiteAsset(slug: string, rawRel: string, content: Buffer): string | null {
+  const target = resolveSiteAssetFile(slug, rawRel);
+  if (!target || content.length > MAX_SITE_ASSET_BYTES) return null;
+  fs.mkdirSync(path.dirname(target.filePath), { recursive: true });
+  fs.writeFileSync(target.filePath, content);
+  return target.relPath;
+}
+
+function copySiteAssetsDir(fromSlug: string, toSlug: string): number {
+  const srcDir = getSiteAssetDir(fromSlug);
+  const dstDir = getSiteAssetDir(toSlug);
+  if (!srcDir || !dstDir || fromSlug === toSlug || !fs.existsSync(srcDir)) return 0;
+  let copied = 0;
+  const walk = (currSrc: string, currDst: string) => {
+    const entries = fs.readdirSync(currSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      if (copied >= 60) return;
+      const srcPath = path.resolve(currSrc, entry.name);
+      const dstPath = path.resolve(currDst, entry.name);
+      if (!isSafeResolvedPath(srcDir, srcPath) || !isSafeResolvedPath(dstDir, dstPath)) continue;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.')) continue;
+        walk(srcPath, dstPath);
+      } else if (entry.isFile() && getSiteAssetExtMime(entry.name)) {
+        fs.mkdirSync(currDst, { recursive: true });
+        fs.copyFileSync(srcPath, dstPath);
+        copied += 1;
+      }
+    }
+  };
+  walk(srcDir, dstDir);
+  return copied;
+}
+
+function removeSiteAssetsDir(slug: string): void {
+  const dir = getSiteAssetDir(slug);
+  if (!dir || !fs.existsSync(dir)) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+function rewriteSiteAssetPathsInHtml(
+  html: string,
+  slug: string,
+  checkExists: (relPath: string) => boolean
+): string {
+  return html.replace(
+    /\b(src|href|poster)=(["'])([^"']+)\2/gi,
+    (whole, attr: string, quote: string, rawRef: string) => {
+      const trimmed = rawRef.trim();
+      if (
+        !trimmed ||
+        /^(https?:|data:|blob:|mailto:|tel:|javascript:|#|\/\/)/i.test(trimmed) ||
+        trimmed.startsWith(`/s/${slug}/`)
+      ) {
+        return whole;
+      }
+      const suffixMatch = trimmed.match(/([?#].*)$/);
+      const suffix = suffixMatch ? suffixMatch[1] : '';
+      const pathPart = suffix ? trimmed.slice(0, -suffix.length) : trimmed;
+      const rel = normalizeAssetRelPath(pathPart);
+      if (!rel || !getSiteAssetExtMime(rel) || !checkExists(rel)) return whole;
+      return `${attr}=${quote}/s/${slug}/${rel}${suffix}${quote}`;
+    }
+  );
+}
 
 // Shared server-side Gemini client (text & structured JSON)
 const ai = new GoogleGenAI({
@@ -426,6 +575,7 @@ async function startServer() {
 
   // Raw body handler strictly for binary video uploads
   app.use('/api/videos', express.json({ limit: '72mb' }));
+  app.use('/api/localhost-hotel/agent/respond', express.json({ limit: '8mb' }));
   app.use(express.json({ limit: '4mb' }));
 
   // ── GitHub OAuth 2.0 (Popup Flow for Iframe Preview) ──────────────────────
@@ -772,7 +922,24 @@ async function startServer() {
 
     sites.unshift(newSite);
     atomicWriteJson(SITES_FILE, sites);
+
+    const rawCopyFrom = typeof req.body?.copyAssetsFromSlug === 'string' ? normalizeSlug(req.body.copyAssetsFromSlug) : '';
+    if (rawCopyFrom && rawCopyFrom !== slug && VALID_SLUG_RE.test(rawCopyFrom)) {
+      copySiteAssetsDir(rawCopyFrom, slug);
+    }
+
     res.status(201).json({ site: newSite });
+  });
+
+  app.post('/api/sites/:slug/assets/copy', (req: Request, res: Response) => {
+    const toSlug = normalizeSlug(req.params.slug);
+    const fromSlug = normalizeSlug(req.body?.fromSlug);
+    if (!VALID_SLUG_RE.test(toSlug) || !VALID_SLUG_RE.test(fromSlug)) {
+      res.status(400).json({ error: 'Ogiltig sidaddress.' });
+      return;
+    }
+    const copied = copySiteAssetsDir(fromSlug, toSlug);
+    res.json({ ok: true, copied, slug: toSlug });
   });
 
   app.put('/api/sites/:slug', (req: Request, res: Response) => {
@@ -824,45 +991,167 @@ async function startServer() {
       return;
     }
     atomicWriteJson(SITES_FILE, next);
+    removeSiteAssetsDir(slug);
     res.json({ deleted: slug });
   });
 
   // ── Live Hosted Website Delivery (/s/:slug) ───────────────────────────────
-  // Serves local seeded sites directly; passes unknown slugs through to the SPA
-  // so permanently stored Firestore websites render at /s/:slug across restarts.
-  app.get('/s/:slug', (req: Request, res: Response, next) => {
-    const slug = normalizeSlug(req.params.slug);
-    if (!VALID_SLUG_RE.test(slug)) {
-      next();
-      return;
-    }
-    const sites = readSites();
-    const site = sites.find((s) => s.slug === slug);
-    if (!site) {
-      next();
-      return;
-    }
+  // Serves local seeded sites AND public Firestore websites directly as HTML
+  // (with a 30s in-memory cache) so visitors don't wait for the full SPA bundle.
+  // Private or unavailable slugs fall through to the SPA for authenticated viewing.
+  const FIRESTORE_SITE_CACHE_TTL_MS = 30_000;
+  const FIRESTORE_SITE_CACHE_MAX = 200;
+  const firestoreSiteCache = new Map<string, { expiresAt: number; html: string }>();
 
-    // Increment real view counter (ignore preview query param)
-    if (req.query.preview !== '1') {
-      site.views += 1;
-      try {
-        atomicWriteJson(SITES_FILE, sites);
-      } catch {
-        // Non-fatal if counter write fails transiently
+  let firebasePublicCfg: { projectId: string; firestoreDatabaseId: string } | null = null;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+      if (
+        typeof parsed.projectId === 'string' &&
+        parsed.projectId.trim() &&
+        typeof parsed.firestoreDatabaseId === 'string' &&
+        parsed.firestoreDatabaseId.trim()
+      ) {
+        firebasePublicCfg = {
+          projectId: parsed.projectId.trim(),
+          firestoreDatabaseId: parsed.firestoreDatabaseId.trim(),
+        };
       }
     }
+  } catch {
+    firebasePublicCfg = null;
+  }
 
+  function sendSandboxedSiteHtml(res: Response, html: string, cacheSec = 0) {
     // Isolate untrusted hosted sites in a unique opaque (null) origin without allow-same-origin
     // so hosted HTML/CSS/JS/forms work while remaining blocked from NordVärd cookies, storage, and APIs.
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (cacheSec > 0) {
+      res.setHeader('Cache-Control', `public, max-age=${cacheSec}`);
+    }
     res.setHeader(
       'Content-Security-Policy',
       "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self';"
     );
-    res.send(site.html);
+    res.send(html);
+  }
+
+  async function fetchPublicFirestoreSiteHtml(
+    slug: string,
+    bypassCache: boolean
+  ): Promise<string | null> {
+    if (!firebasePublicCfg || !VALID_SLUG_RE.test(slug)) return null;
+    const now = Date.now();
+    if (!bypassCache) {
+      const cached = firestoreSiteCache.get(slug);
+      if (cached && cached.expiresAt > now) {
+        return cached.html;
+      }
+      if (cached) firestoreSiteCache.delete(slug);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const url =
+        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebasePublicCfg.projectId)}` +
+        `/databases/${encodeURIComponent(firebasePublicCfg.firestoreDatabaseId)}` +
+        `/documents/sites/${encodeURIComponent(slug)}`;
+      const resp = await fetch(url, { signal: controller.signal });
+      if (!resp.ok) return null;
+      const docJson = (await resp.json()) as {
+        fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+      };
+      const fields = docJson.fields;
+      if (!fields || fields.isPublic?.booleanValue === false) return null;
+      const html = typeof fields.html?.stringValue === 'string' ? fields.html.stringValue : '';
+      if (!html.trim()) return null;
+
+      for (const [k, v] of firestoreSiteCache.entries()) {
+        if (v.expiresAt <= now) firestoreSiteCache.delete(k);
+      }
+      while (firestoreSiteCache.size >= FIRESTORE_SITE_CACHE_MAX) {
+        const oldest = firestoreSiteCache.keys().next().value;
+        if (!oldest) break;
+        firestoreSiteCache.delete(oldest);
+      }
+      firestoreSiteCache.set(slug, {
+        expiresAt: now + FIRESTORE_SITE_CACHE_TTL_MS,
+        html,
+      });
+      return html;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ── Live Hosted Site Assets (/s/:slug/*) ──────────────────────────────────
+  // Serves per-site JS/CSS/JSON/images/fonts directly at /s/:slug/<path>
+  // with CORS/CORP headers so scripts & ES modules work inside the opaque-origin sandbox.
+  // Missing assets always return a real 404 (never NordVärd's SPA index.html).
+  app.get('/s/:slug/*', (req: Request, res: Response) => {
+    const slug = normalizeSlug(req.params.slug);
+    const rawRel = typeof req.params[0] === 'string' ? req.params[0] : '';
+    const target = resolveSiteAssetFile(slug, rawRel);
+    if (!target) {
+      res.status(404).type('text/plain; charset=utf-8').send('Filen hittades inte.');
+      return;
+    }
+    try {
+      const stat = fs.statSync(target.filePath);
+      if (!stat.isFile()) {
+        res.status(404).type('text/plain; charset=utf-8').send('Filen hittades inte.');
+        return;
+      }
+      res.setHeader('Content-Type', target.mime);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.sendFile(target.filePath);
+    } catch {
+      res.status(404).type('text/plain; charset=utf-8').send('Filen hittades inte.');
+    }
+  });
+
+  app.get('/s/:slug', async (req: Request, res: Response, next) => {
+    const slug = normalizeSlug(req.params.slug);
+    if (!VALID_SLUG_RE.test(slug)) {
+      next();
+      return;
+    }
+    const rewriteIfAssets = (html: string) =>
+      rewriteSiteAssetPathsInHtml(html, slug, (rel) => hasSiteAsset(slug, rel));
+
+    const sites = readSites();
+    const site = sites.find((s) => s.slug === slug);
+    if (site) {
+      // Increment real view counter (ignore preview query param)
+      if (req.query.preview !== '1') {
+        site.views += 1;
+        try {
+          atomicWriteJson(SITES_FILE, sites);
+        } catch {
+          // Non-fatal if counter write fails transiently
+        }
+      }
+      sendSandboxedSiteHtml(res, rewriteIfAssets(site.html));
+      return;
+    }
+
+    const cloudHtml = await fetchPublicFirestoreSiteHtml(slug, req.query.refresh === '1');
+    if (cloudHtml) {
+      sendSandboxedSiteHtml(res, rewriteIfAssets(cloudHtml), 30);
+      return;
+    }
+
+    next();
   });
 
   // ── Hosted Video Library API ──────────────────────────────────────────────
@@ -1615,8 +1904,54 @@ async function startServer() {
     return text.length <= 700_000 ? text : null;
   }
 
+  async function fetchGithubRawBuffer(
+    owner: string,
+    repo: string,
+    branch: string,
+    filePath: string,
+    accessToken?: string | null
+  ): Promise<Buffer | null> {
+    const encodedPath = filePath
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const url = accessToken
+      ? new URL(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`
+        )
+      : new URL(
+          `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${encodedPath}`
+        );
+
+    const allowedHost = accessToken ? 'api.github.com' : 'raw.githubusercontent.com';
+    if (url.protocol !== 'https:' || url.hostname !== allowedHost) {
+      return null;
+    }
+
+    const reqHeaders: Record<string, string> = { 'User-Agent': 'NordVard-Host' };
+    if (accessToken) {
+      reqHeaders.Authorization = `Bearer ${accessToken}`;
+      reqHeaders.Accept = 'application/vnd.github.raw+json';
+    }
+
+    const resp = await fetch(url, {
+      headers: reqHeaders,
+      signal: AbortSignal.timeout(12_000),
+      redirect: 'error',
+    });
+    if (!resp.ok) return null;
+    const arr = await resp.arrayBuffer();
+    if (arr.byteLength > MAX_SITE_ASSET_BYTES) return null;
+    return Buffer.from(arr);
+  }
+
   app.post('/api/github/import', async (req: Request, res: Response) => {
-    const { repoUrl, branch: requestedBranch, filePath: requestedFile } = req.body ?? {};
+    const {
+      repoUrl,
+      branch: requestedBranch,
+      filePath: requestedFile,
+      slug: requestedSlug,
+    } = req.body ?? {};
     const target = parseGithubTarget(repoUrl);
     if (!target) {
       res.status(400).json({
@@ -1762,57 +2097,137 @@ async function startServer() {
 
       const importedFiles: string[] = [selectedFile];
       const existingSet = new Set(allBlobs.map((b) => b.path));
+      const baseDir = path.posix.dirname(selectedFile);
+      const rawCandidateSlug =
+        typeof requestedSlug === 'string' && requestedSlug.trim()
+          ? normalizeSlug(requestedSlug)
+          : normalizeSlug(repo);
+      const assetSlug =
+        VALID_SLUG_RE.test(rawCandidateSlug) && !RESERVED_SLUGS.has(rawCandidateSlug)
+          ? rawCandidateSlug
+          : normalizeSlug(repo);
 
-      // 3. Inline linked local CSS stylesheets (up to 6 stylesheets)
-      let processedHtml = rawHtml;
-      const cssLinkMatches = Array.from(
-        rawHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi)
-      );
-      const cssLinkMatchesRev = Array.from(
-        rawHtml.matchAll(/<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']stylesheet["'][^>]*>/gi)
-      );
-      const allCssMatches = [...cssLinkMatches, ...cssLinkMatchesRev].slice(0, 6);
-
-      for (const match of allCssMatches) {
-        const fullTag = match[0];
-        const href = match[1];
-        const resolvedCss = resolveRelativeRepoPath(selectedFile, href);
-        if (!resolvedCss || !existingSet.has(resolvedCss)) continue;
-        const cssContent = await fetchGithubRaw(owner, repo, branch, resolvedCss, accessToken);
-        if (cssContent !== null) {
-          // Rewrite relative url(...) inside CSS to raw.githubusercontent.com
-          const rewrittenCss = cssContent.replace(
-            /url\((['"]?)([^'")]+)\1\)/gi,
-            (whole, quote: string, assetRef: string) => {
-              const resolvedAsset = resolveRelativeRepoPath(resolvedCss, assetRef);
-              if (!resolvedAsset || !existingSet.has(resolvedAsset)) return whole;
-              const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${resolvedAsset.split('/').map(encodeURIComponent).join('/')}`;
-              return `url(${quote}${rawUrl}${quote})`;
+      const findRepoAsset = (baseFile: string, ref: string): string | null => {
+        const cleanRef = ref.split('#')[0].split('?')[0].trim();
+        if (!cleanRef || /^(https?:|data:|blob:|mailto:|tel:|\/\/)/i.test(cleanRef)) {
+          return null;
+        }
+        // For web-root paths like "/portal.js" inside "public/index.html", check "public/portal.js" first.
+        if (cleanRef.startsWith('/')) {
+          const dir = path.posix.dirname(baseFile);
+          if (dir && dir !== '.') {
+            const relCandidate = path.posix.normalize(`${dir}/${cleanRef.slice(1)}`);
+            if (!relCandidate.startsWith('..') && !relCandidate.includes('..') && existingSet.has(relCandidate)) {
+              return relCandidate;
             }
-          );
-          if (processedHtml.length + rewrittenCss.length < 720_000) {
-            const safeCss = rewrittenCss.replace(/<\/style/gi, '<\\/style');
-            processedHtml = processedHtml.replace(
-              fullTag,
-              () => `<style>/* ${resolvedCss} */\n${safeCss}\n</style>`
-            );
-            importedFiles.push(resolvedCss);
           }
+        }
+        const resolved = resolveRelativeRepoPath(baseFile, ref);
+        return resolved && existingSet.has(resolved) ? resolved : null;
+      };
+
+      const toWebRelPath = (repoPath: string): string | null => {
+        if (baseDir && baseDir !== '.' && repoPath.startsWith(`${baseDir}/`)) {
+          return normalizeAssetRelPath(repoPath.slice(baseDir.length + 1));
+        }
+        return normalizeAssetRelPath(repoPath);
+      };
+
+      const warnings: string[] = [];
+      const servedAssets: string[] = [];
+      const savedRelSet = new Set<string>();
+      const savedRepoSet = new Set<string>();
+
+      const persistRepoAsset = async (repoPath: string): Promise<string | null> => {
+        if (savedRepoSet.size >= MAX_SITE_ASSETS_PER_IMPORT && !savedRepoSet.has(repoPath)) {
+          return null;
+        }
+        const webRel = toWebRelPath(repoPath);
+        if (!webRel || !getSiteAssetExtMime(webRel)) return null;
+        if (savedRepoSet.has(repoPath)) return webRel;
+
+        const buf = await fetchGithubRawBuffer(owner, repo, branch, repoPath, accessToken);
+        if (!buf) return null;
+        const storedRel = saveSiteAsset(assetSlug, webRel, buf);
+        if (!storedRel) return null;
+
+        savedRepoSet.add(repoPath);
+        savedRelSet.add(storedRel);
+        if (!importedFiles.includes(repoPath)) importedFiles.push(repoPath);
+        servedAssets.push(`/s/${assetSlug}/${storedRel}`);
+
+        if (/\.(js|mjs)$/i.test(storedRel)) {
+          const jsText = buf.toString('utf8');
+          if (/fetch\(\s*['"`]\/api\//i.test(jsText)) {
+            warnings.push(
+              `Skriptet "${storedRel}" anropar en egen backend (/api/...). NordVärd serverar filen på /s/${assetSlug}/${storedRel}, men backend-anrop kräver en körande server via Tunnelhotellet eller Cloudflare Tunnel.`
+            );
+          }
+        }
+        return storedRel;
+      };
+
+      // Reset stale assets for this slug before syncing fresh files from GitHub
+      if (VALID_SLUG_RE.test(assetSlug) && !RESERVED_SLUGS.has(assetSlug)) {
+        removeSiteAssetsDir(assetSlug);
+      }
+
+      // 3. Collect and persist referenced local JS/CSS/images + sibling web-root assets
+      const webRootPrefix = baseDir && baseDir !== '.' ? `${baseDir}/` : '';
+      const candidateRepoPaths = new Set<string>();
+
+      // Explicit refs inside index.html (script/link/img/source/video/audio)
+      for (const m of rawHtml.matchAll(/\b(?:src|href|poster)=["']([^"']+)["']/gi)) {
+        const found = findRepoAsset(selectedFile, m[1]);
+        if (found && getSiteAssetExtMime(found)) candidateRepoPaths.add(found);
+      }
+
+      // Sibling static assets inside the same directory as index.html (e.g. public/portal.js, public/chunks/*)
+      for (const blob of scopedBlobs) {
+        if (candidateRepoPaths.size >= MAX_SITE_ASSETS_PER_IMPORT) break;
+        if (blob.path === selectedFile || blob.path.includes('node_modules/')) continue;
+        if (webRootPrefix && !blob.path.startsWith(webRootPrefix)) continue;
+        if (getSiteAssetExtMime(blob.path)) candidateRepoPaths.add(blob.path);
+      }
+
+      for (const repoPath of candidateRepoPaths) {
+        await persistRepoAsset(repoPath);
+      }
+
+      // Warn if any local <script src="..."> could not be found in the repo
+      for (const m of rawHtml.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
+        const src = m[1].trim();
+        if (/^(https?:|data:|blob:|\/\/)/i.test(src)) continue;
+        const resolved = findRepoAsset(selectedFile, src);
+        if (!resolved || !savedRepoSet.has(resolved)) {
+          warnings.push(`Skriptet "${src}" hittades inte i repot.`);
         }
       }
 
-      // 4. Rewrite relative image/poster/src attributes to raw.githubusercontent.com
+      // 4. Rewrite local asset URLs in index.html to /s/<slug>/<path>
+      let processedHtml = rewriteSiteAssetPathsInHtml(rawHtml, assetSlug, (rel) =>
+        savedRelSet.has(rel)
+      );
+
+      // Fallback rewrite if an asset lived outside webRootPrefix (e.g. at repo root while index.html is in public/)
       processedHtml = processedHtml.replace(
-        /\b(src|poster)=["']([^"']+)["']/gi,
-        (whole, attr: string, ref: string) => {
-          const resolvedAsset = resolveRelativeRepoPath(selectedFile, ref);
-          if (!resolvedAsset || !existingSet.has(resolvedAsset)) return whole;
-          if (!/\.(png|jpe?g|webp|gif|svg|avif|mp4|webm)$/i.test(resolvedAsset)) return whole;
-          const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${resolvedAsset.split('/').map(encodeURIComponent).join('/')}`;
-          if (!importedFiles.includes(resolvedAsset) && importedFiles.length < 20) {
-            importedFiles.push(resolvedAsset);
+        /\b(src|href|poster)=(["'])([^"']+)\2/gi,
+        (whole, attr: string, quote: string, rawRef: string) => {
+          const trimmed = rawRef.trim();
+          if (
+            !trimmed ||
+            /^(https?:|data:|blob:|mailto:|tel:|javascript:|#|\/\/)/i.test(trimmed) ||
+            trimmed.startsWith(`/s/${assetSlug}/`)
+          ) {
+            return whole;
           }
-          return `${attr}="${rawUrl}"`;
+          const resolved = findRepoAsset(selectedFile, trimmed);
+          if (!resolved || !savedRepoSet.has(resolved)) return whole;
+          const webRel = toWebRelPath(resolved);
+          if (!webRel || !savedRelSet.has(webRel)) return whole;
+          const suffixMatch = trimmed.match(/([?#].*)$/);
+          const suffix = suffixMatch ? suffixMatch[1] : '';
+          return `${attr}=${quote}/s/${assetSlug}/${webRel}${suffix}${quote}`;
         }
       );
 
@@ -1822,14 +2237,15 @@ async function startServer() {
 
       if (processedHtml.length > 745_000) {
         res.status(413).json({
-          error: 'Den sammanslagna sidan överskrider 745 KB. Välj en mindre HTML-fil eller färre stilmallar.',
+          error: 'HTML-filen överskrider 745 KB. Välj en mindre HTML-fil.',
         });
         return;
       }
 
       res.json({
         title: (extractedTitle || meta.name || repo).slice(0, 100),
-        slug: normalizeSlug(repo),
+        slug: assetSlug,
+        assetSlug,
         description: (meta.description || `Importerad från github.com/${owner}/${repo}.`).slice(
           0,
           260
@@ -1839,6 +2255,8 @@ async function startServer() {
         htmlFiles,
         selectedFile,
         importedFiles,
+        servedAssets,
+        warnings: warnings.length > 0 ? warnings : undefined,
         owner,
         repo,
       });
@@ -2290,6 +2708,14 @@ async function startServer() {
     sqliteStore.logEvent(type, detail);
   });
 
+  // ── Localhost Server Hotel (/l/:slug relay) ───────────────────────────────
+  const localhostHotel = registerLocalhostHotelRoutes(app, DATA_DIR, {
+    getAppOrigin: getAppUrl,
+    onEvent: (type, detail) => {
+      sqliteStore.logEvent(type, detail);
+    },
+  });
+
   // ── Vite Dev Middleware / Production Static Fallback ──────────────────────
   if (!isProduction) {
     const vite = await createViteServer({
@@ -2299,8 +2725,26 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.resolve(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
@@ -2320,6 +2764,7 @@ async function startServer() {
     shuttingDown = true;
     sqliteStore.logEvent('server_shutdown', `Stänger ner säkert (${signal})`);
     cfTunnel.stop();
+    localhostHotel.stop();
     server.close(() => {
       sqliteStore.close();
       process.exit(0);

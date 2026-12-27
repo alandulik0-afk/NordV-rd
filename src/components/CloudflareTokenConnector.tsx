@@ -88,10 +88,12 @@ export function CloudflareTokenConnector({
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const loadAccount = useCallback(async () => {
+  const loadAccount = useCallback(async (refresh = false) => {
     setLoadingAccount(true);
     try {
-      const res = await fetch('/api/cloudflare-tunnel/account');
+      const res = await fetch(
+        refresh ? '/api/cloudflare-tunnel/account?refresh=1' : '/api/cloudflare-tunnel/account'
+      );
       const data = (await res.json()) as CfAccountState;
       setAccountState(data);
     } catch {
@@ -528,7 +530,7 @@ export function CloudflareTokenConnector({
             <button
               type="button"
               disabled={loadingAccount}
-              onClick={() => void loadAccount()}
+              onClick={() => void loadAccount(true)}
               className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingAccount ? 'animate-spin' : ''}`} />
