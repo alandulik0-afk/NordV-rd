@@ -66,6 +66,7 @@ interface QueuedRelayJob {
 interface PendingVisitor {
   job: QueuedRelayJob;
   startedAt: number;
+  visitorOrigin: string;
   timer: ReturnType<typeof setTimeout>;
   res: Response;
   settled: boolean;
@@ -90,6 +91,7 @@ const STRIP_REQUEST_HEADERS = new Set([
   'te',
   'trailer',
   'cookie',
+  'accept-encoding',
   'x-forwarded-for',
   'x-forwarded-host',
   'x-forwarded-proto',
@@ -191,9 +193,13 @@ function rewriteRelayedJs(js: string, origin: string, slug: string): string {
     .replace(/fetch\(\s*`\/api\//g, `fetch(\`${safeBase}`);
 }
 
-function renderOfflinePage(room: StoredRoom): string {
+function renderOfflinePage(room: StoredRoom, origin: string): string {
   const safeName = escapeHtml(room.name);
   const safeSlug = escapeHtml(room.slug);
+  const safeOrigin = escapeHtml(origin);
+  const agentUrl = `${safeOrigin}/api/localhost-hotel/rooms/${safeSlug}/agent.mjs`;
+  const cmdLine = `curl -fsSL "${agentUrl}" -o "%TEMP%\\nordvard-relay-${safeSlug}.mjs" && set "NORDVARD_TOKEN=DIN_NYCKEL" && set "NORDVARD_URL=${safeOrigin}" && set "LOCAL_PORT=${room.port}" && node "%TEMP%\\nordvard-relay-${safeSlug}.mjs"`;
+  const shLine = `curl -fsSL "${agentUrl}" -o /tmp/nordvard-relay-${safeSlug}.mjs && NORDVARD_TOKEN="DIN_NYCKEL" NORDVARD_URL="${safeOrigin}" LOCAL_PORT=${room.port} node /tmp/nordvard-relay-${safeSlug}.mjs`;
   return `<!doctype html>
 <html lang="sv">
 <head>
@@ -202,11 +208,12 @@ function renderOfflinePage(room: StoredRoom): string {
   <title>${safeName} — Localhost-hotell offline</title>
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f8f9fa; color: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; box-sizing: border-box; }
-    .card { max-width: 520px; width: 100%; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; }
+    .card { max-width: 620px; width: 100%; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; }
     h1 { margin: 0 0 8px; font-size: 20px; }
-    p { margin: 0 0 14px; font-size: 14px; line-height: 1.6; color: #475569; }
-    code { display: block; background: #0f172a; color: #f8fafc; padding: 12px 14px; border-radius: 8px; font-size: 12px; overflow-x: auto; margin: 12px 0; }
-    a { display: inline-block; color: #1d4ed8; font-size: 14px; font-weight: 500; text-decoration: none; }
+    p { margin: 0 0 12px; font-size: 14px; line-height: 1.6; color: #475569; }
+    .label { font-size: 12px; font-weight: 600; color: #334155; margin: 14px 0 4px; }
+    code { display: block; background: #0f172a; color: #f8fafc; padding: 12px 14px; border-radius: 8px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+    a { display: inline-block; margin-top: 16px; color: #1d4ed8; font-size: 14px; font-weight: 500; text-decoration: none; }
     a:hover { text-decoration: underline; }
     .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #92400e; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; padding: 3px 8px; margin-bottom: 12px; }
   </style>
@@ -216,8 +223,11 @@ function renderOfflinePage(room: StoredRoom): string {
     <div class="badge">Väntar på lokal agent</div>
     <h1>${safeName} är inte ansluten just nu</h1>
     <p>Det här localhost-rummet vidarebefordrar besökare till <strong>localhost:${room.port}</strong> via NordVärd Localhost-hotell (<strong>/l/${safeSlug}</strong>), men din lokala agent körs inte just nu.</p>
-    <p>Starta din server på port ${room.port} och kör din sparade NordVärd-agent i terminalen för att göra sidan live direkt.</p>
-    <code>NORDVARD_TOKEN="DIN_NYCKEL" node nordvard-relay-${safeSlug}.mjs</code>
+    <p>Starta din server på port ${room.port} och klistra in kommandot nedan (ersätt <strong>DIN_NYCKEL</strong> med din token från NordVärd):</p>
+    <div class="label">Windows CMD</div>
+    <code>${cmdLine}</code>
+    <div class="label">macOS / Linux</div>
+    <code>${shLine}</code>
     <a href="/">← Tillbaka till NordVärd</a>
   </div>
 </body>
@@ -225,46 +235,73 @@ function renderOfflinePage(room: StoredRoom): string {
 }
 
 function buildAgentScript(slug: string, defaultPort: number, defaultOrigin: string): string {
-  const safeSlug = slug.replace(/[^a-z0-9-]/g, '');
+  const safeSlug = slug.replace(/[^a-z0-9-]/g, '') || 'relay';
   const safeOrigin = /^https?:\/\//i.test(defaultOrigin) ? defaultOrigin.replace(/\/+$/, '') : 'http://localhost:3000';
   return `#!/usr/bin/env node
-// NordVärd Localhost-hotell agent för /l/${safeSlug}
+// NordVärd Localhost-hotell relay-agent (/l/${safeSlug})
 // Kräver inga externa paket (Node.js 18+).
-// Kör: NORDVARD_TOKEN="din_nyckel" node nordvard-relay-${safeSlug}.mjs
+// Stöder miljövariabler: NORDVARD_TOKEN, NORDVARD_URL, LOCAL_PORT, LOCAL_HOST
 
 import http from 'node:http';
+import net from 'node:net';
 
 const SERVER_URL = (process.env.NORDVARD_URL || ${JSON.stringify(safeOrigin)}).replace(/\\/+$/, '');
 const TOKEN = (process.env.NORDVARD_TOKEN || '').trim();
 const LOCAL_PORT = Number(process.env.LOCAL_PORT || ${defaultPort});
-const LOCAL_HOST = process.env.LOCAL_HOST || '127.0.0.1';
+const EXPLICIT_HOST = (process.env.LOCAL_HOST || '').trim();
+let activeLocalHost = EXPLICIT_HOST || '127.0.0.1';
 
 if (!TOKEN) {
-  console.error('Saknar NORDVARD_TOKEN. Starta med: NORDVARD_TOKEN="din_nyckel" node nordvard-relay-${safeSlug}.mjs');
+  console.error('[NordVärd] Saknar NORDVARD_TOKEN.');
+  console.error('Exempel (Windows CMD): set "NORDVARD_TOKEN=din_nyckel" && node nordvard-relay-${safeSlug}.mjs');
+  console.error('Exempel (macOS/Linux): NORDVARD_TOKEN="din_nyckel" node nordvard-relay-${safeSlug}.mjs');
   process.exit(1);
 }
 if (!Number.isInteger(LOCAL_PORT) || LOCAL_PORT < 1 || LOCAL_PORT > 65535) {
-  console.error('Ogiltig LOCAL_PORT:', process.env.LOCAL_PORT);
+  console.error('[NordVärd] Ogiltig LOCAL_PORT:', process.env.LOCAL_PORT);
   process.exit(1);
 }
 if (!/^https?:\\/\\//i.test(SERVER_URL)) {
-  console.error('Ogiltig NORDVARD_URL:', SERVER_URL);
+  console.error('[NordVärd] Ogiltig NORDVARD_URL:', SERVER_URL);
   process.exit(1);
 }
 
 const MAX_RES_BYTES = ${MAX_RES_BODY_BYTES};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let roomLabel = ${JSON.stringify(safeSlug)};
 
-function forwardToLocal(job) {
+function checkTcp(host, port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    const done = (ok) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(900);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+async function detectLocalHost() {
+  if (EXPLICIT_HOST) return EXPLICIT_HOST;
+  if (await checkTcp('127.0.0.1', LOCAL_PORT)) return '127.0.0.1';
+  if (await checkTcp('::1', LOCAL_PORT)) return '::1';
+  return '127.0.0.1';
+}
+
+function sendLocalRequest(host, job) {
   return new Promise((resolve) => {
     const start = Date.now();
     const safePath = typeof job.path === 'string' && job.path.startsWith('/') ? job.path : '/';
     const headers = { ...(job.headers || {}) };
-    headers.host = LOCAL_HOST + ':' + LOCAL_PORT;
+    headers.host = (host.includes(':') ? '[' + host + ']' : host) + ':' + LOCAL_PORT;
 
     const req = http.request(
       {
-        hostname: LOCAL_HOST,
+        hostname: host,
         port: LOCAL_PORT,
         path: safePath,
         method: job.method || 'GET',
@@ -286,20 +323,27 @@ function forwardToLocal(job) {
             else if (Array.isArray(v)) outHeaders[k] = v.join(', ');
           }
           resolve({
-            id: job.id,
-            status: res.statusCode || 200,
-            headers: outHeaders,
-            bodyBase64: Buffer.concat(chunks).toString('base64'),
-            latencyMs: Date.now() - start,
+            ok: true,
+            payload: {
+              id: job.id,
+              status: res.statusCode || 200,
+              headers: outHeaders,
+              bodyBase64: Buffer.concat(chunks).toString('base64'),
+              latencyMs: Date.now() - start,
+            },
           });
         });
         res.on('error', (err) => {
           resolve({
-            id: job.id,
-            status: 502,
-            headers: { 'content-type': 'text/plain; charset=utf-8' },
-            bodyBase64: Buffer.from('Lokalt serverfel: ' + err.message).toString('base64'),
-            latencyMs: Date.now() - start,
+            ok: false,
+            code: err.code || '',
+            payload: {
+              id: job.id,
+              status: 502,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+              bodyBase64: Buffer.from('Lokalt serverfel: ' + err.message).toString('base64'),
+              latencyMs: Date.now() - start,
+            },
           });
         });
       }
@@ -308,11 +352,15 @@ function forwardToLocal(job) {
     req.on('timeout', () => req.destroy(new Error('Timeout mot localhost:' + LOCAL_PORT)));
     req.on('error', (err) => {
       resolve({
-        id: job.id,
-        status: 502,
-        headers: { 'content-type': 'text/plain; charset=utf-8' },
-        bodyBase64: Buffer.from('Kunde inte nå localhost:' + LOCAL_PORT + ' — ' + err.message).toString('base64'),
-        latencyMs: Date.now() - start,
+        ok: false,
+        code: err.code || '',
+        payload: {
+          id: job.id,
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+          bodyBase64: Buffer.from('Kunde inte nå localhost:' + LOCAL_PORT + ' — ' + err.message).toString('base64'),
+          latencyMs: Date.now() - start,
+        },
       });
     });
 
@@ -323,10 +371,24 @@ function forwardToLocal(job) {
   });
 }
 
+async function forwardToLocal(job) {
+  let attempt = await sendLocalRequest(activeLocalHost, job);
+  // Automatic IPv4/IPv6 loopback fallback (e.g., Vite listening only on ::1)
+  if (!attempt.ok && !EXPLICIT_HOST && attempt.code === 'ECONNREFUSED') {
+    const altHost = activeLocalHost === '127.0.0.1' ? '::1' : '127.0.0.1';
+    const second = await sendLocalRequest(altHost, job);
+    if (second.ok) {
+      activeLocalHost = altHost;
+      attempt = second;
+    }
+  }
+  return attempt.payload;
+}
+
 async function handleJob(job) {
   const result = await forwardToLocal(job);
   try {
-    await fetch(SERVER_URL + '/api/localhost-hotel/agent/respond', {
+    const resp = await fetch(SERVER_URL + '/api/localhost-hotel/agent/respond', {
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + TOKEN,
@@ -334,14 +396,58 @@ async function handleJob(job) {
       },
       body: JSON.stringify(result),
     });
+    if (resp.status === 401) {
+      console.error('[NordVärd] Token avvisades eller återkallades (HTTP 401). Avslutar.');
+      process.exit(1);
+    }
+    if (!resp.ok && resp.status !== 404 && resp.status !== 409) {
+      console.error('[NordVärd] Kunde inte lämna svar (HTTP ' + resp.status + ').');
+    }
   } catch (err) {
     console.error('[NordVärd] Kunde inte skicka svar:', err.message);
   }
 }
 
+async function handshake() {
+  try {
+    const resp = await fetch(
+      SERVER_URL + '/api/localhost-hotel/agent/ping?port=' + encodeURIComponent(String(LOCAL_PORT)),
+      {
+        headers: { Authorization: 'Bearer ' + TOKEN },
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    if (resp.status === 401) {
+      console.error('[NordVärd] Ogiltig eller återkallad token (HTTP 401). Kontrollera NORDVARD_TOKEN.');
+      process.exit(1);
+    }
+    if (resp.ok) {
+      const info = await resp.json();
+      if (info && info.slug) roomLabel = info.slug;
+      const pubUrl = (info && info.publicUrl) || (SERVER_URL + '/l/' + roomLabel);
+      console.log('[NordVärd] Ansluten! /l/' + roomLabel + ' -> http://localhost:' + LOCAL_PORT);
+      console.log('[NordVärd] Publik länk: ' + pubUrl);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.error('[NordVärd] Kunde inte nå servern (' + SERVER_URL + '):', err.message);
+    return false;
+  }
+}
+
 async function loop() {
-  console.log('[NordVärd] Ansluter /l/${safeSlug} -> http://' + LOCAL_HOST + ':' + LOCAL_PORT);
-  console.log('[NordVärd] Publik länk: ' + SERVER_URL + '/l/${safeSlug}');
+  activeLocalHost = await detectLocalHost();
+  const localReachable = await checkTcp(activeLocalHost, LOCAL_PORT);
+  if (!localReachable) {
+    console.warn('[NordVärd] Obs: Ingen lokal server svarar på port ' + LOCAL_PORT + ' just nu. Starta den så fungerar länken direkt.');
+  }
+
+  let connected = await handshake();
+  if (!connected) {
+    console.log('[NordVärd] Försöker ansluta mot ' + SERVER_URL + '...');
+  }
+
   while (true) {
     try {
       const resp = await fetch(
@@ -352,8 +458,13 @@ async function loop() {
         }
       );
       if (resp.status === 401) {
-        console.error('[NordVärd] Ogiltig token (HTTP 401). Kontrollera NORDVARD_TOKEN.');
+        console.error('[NordVärd] Ogiltig eller återkallad token (HTTP 401). Kontrollera NORDVARD_TOKEN.');
         process.exit(1);
+      }
+      if (!connected && (resp.ok || resp.status === 204)) {
+        connected = true;
+        console.log('[NordVärd] Ansluten! /l/' + roomLabel + ' -> http://localhost:' + LOCAL_PORT);
+        console.log('[NordVärd] Publik länk: ' + SERVER_URL + '/l/' + roomLabel);
       }
       if (resp.status === 204) continue;
       if (!resp.ok) {
@@ -365,11 +476,17 @@ async function loop() {
         void handleJob(data.job);
       }
     } catch (err) {
+      connected = false;
       console.error('[NordVärd] Återansluter om 2s...', err.message);
       await sleep(2000);
     }
   }
 }
+
+process.on('SIGINT', () => {
+  console.log('\\n[NordVärd] Relay avslutad.');
+  process.exit(0);
+});
 
 void loop();
 `;
@@ -756,6 +873,14 @@ export function registerLocalhostHotelRoutes(
     res.json({ deleted: slug });
   });
 
+  app.get('/api/localhost-hotel/agent.mjs', (req: Request, res: Response) => {
+    const origin = getSafeRequestOrigin(req, options.getAppOrigin());
+    const script = buildAgentScript('relay', 3000, origin);
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="nordvard-relay.mjs"');
+    res.send(script);
+  });
+
   app.get('/api/localhost-hotel/rooms/:slug/agent.mjs', (req: Request, res: Response) => {
     const slug = normalizeSlug(req.params.slug);
     const room = readRooms().find((r) => r.slug === slug);
@@ -770,7 +895,39 @@ export function registerLocalhostHotelRoutes(
     res.send(script);
   });
 
-  // ── Agent Long-Poll & Response API (Bearer token auth) ────────────────────
+  // ── Agent Handshake, Long-Poll & Response API (Bearer token auth) ─────────
+  app.get('/api/localhost-hotel/agent/ping', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const found = findRoomByBearer(req);
+    if (!found) {
+      res.status(401).json({ error: 'Ogiltig eller återkallad agenttoken.' });
+      return;
+    }
+    const { room, rooms, index } = found;
+    const nowMs = Date.now();
+    lastSeenMsBySlug.set(room.slug, nowMs);
+    const reportedPort = parsePort(req.query.port);
+    const nextPort = reportedPort !== null ? reportedPort : room.port;
+    rooms[index] = {
+      ...rooms[index],
+      port: nextPort,
+      lastSeenAt: new Date(nowMs).toISOString(),
+    };
+    try {
+      writeRooms(rooms);
+    } catch {
+      // non-fatal
+    }
+    const origin = getSafeRequestOrigin(req, options.getAppOrigin());
+    res.json({
+      ok: true,
+      slug: room.slug,
+      name: room.name,
+      port: nextPort,
+      publicUrl: `${origin}/l/${room.slug}`,
+      tunnelUrl: room.tunnelSlug ? `${origin}/t/${room.tunnelSlug}` : null,
+    });
+  });
   app.get('/api/localhost-hotel/agent/poll', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const found = findRoomByBearer(req);
@@ -876,6 +1033,10 @@ export function registerLocalhostHotelRoutes(
       const lower = k.toLowerCase();
       if (STRIP_RESPONSE_HEADERS.has(lower) || typeof v !== 'string') continue;
       if (lower === 'content-type') contentType = v;
+      if (lower === 'location' && /^\/(?!\/|l\/)/.test(v)) {
+        entry.res.setHeader('location', `/l/${room.slug}${v}`);
+        continue;
+      }
       entry.res.setHeader(lower, v);
     }
     entry.res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -894,8 +1055,7 @@ export function registerLocalhostHotelRoutes(
       entry.res.setHeader('Access-Control-Allow-Origin', '*');
       entry.res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       if (ctLower.includes('javascript')) {
-        const origin = getSafeRequestOrigin(req, options.getAppOrigin());
-        const rewrittenJs = rewriteRelayedJs(bodyBuf.toString('utf8'), origin, room.slug);
+        const rewrittenJs = rewriteRelayedJs(bodyBuf.toString('utf8'), entry.visitorOrigin, room.slug);
         finalBody = Buffer.from(rewrittenJs, 'utf8');
       }
     }
@@ -948,7 +1108,7 @@ export function registerLocalhostHotelRoutes(
       }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.status(503).send(renderOfflinePage(room));
+      res.status(503).send(renderOfflinePage(room, getSafeRequestOrigin(req, options.getAppOrigin())));
       return;
     }
 
@@ -1009,6 +1169,7 @@ export function registerLocalhostHotelRoutes(
     const entry: PendingVisitor = {
       job,
       startedAt: Date.now(),
+      visitorOrigin: getSafeRequestOrigin(req, options.getAppOrigin()),
       res,
       settled: false,
       timer: setTimeout(() => {

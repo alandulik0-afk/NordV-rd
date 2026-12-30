@@ -348,16 +348,25 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
     }
   };
 
-  const buildShellCmd = (roomSlug: string, roomPort: number, tokenValue?: string) => {
+  const buildCmdOneLiner = (roomSlug: string, roomPort: number, tokenValue?: string) => {
     const tokenPart = tokenValue || 'DIN_NYCKEL';
-    const origin = appOrigin || 'http://localhost:3000';
-    return `NORDVARD_TOKEN="${tokenPart}" NORDVARD_URL="${origin}" LOCAL_PORT=${roomPort} node nordvard-relay-${roomSlug}.mjs`;
+    const origin = (appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+    const agentUrl = `${origin}/api/localhost-hotel/rooms/${encodeURIComponent(roomSlug)}/agent.mjs`;
+    return `curl -fsSL "${agentUrl}" -o "%TEMP%\\nordvard-relay-${roomSlug}.mjs" && set "NORDVARD_TOKEN=${tokenPart}" && set "NORDVARD_URL=${origin}" && set "LOCAL_PORT=${roomPort}" && node "%TEMP%\\nordvard-relay-${roomSlug}.mjs"`;
   };
 
   const buildPowerShellCmd = (roomSlug: string, roomPort: number, tokenValue?: string) => {
     const tokenPart = tokenValue || 'DIN_NYCKEL';
-    const origin = appOrigin || 'http://localhost:3000';
-    return `$env:NORDVARD_TOKEN="${tokenPart}"; $env:NORDVARD_URL="${origin}"; $env:LOCAL_PORT="${roomPort}"; node nordvard-relay-${roomSlug}.mjs`;
+    const origin = (appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+    const agentUrl = `${origin}/api/localhost-hotel/rooms/${encodeURIComponent(roomSlug)}/agent.mjs`;
+    return `irm "${agentUrl}" -OutFile "$env:TEMP\\nordvard-relay-${roomSlug}.mjs"; $env:NORDVARD_TOKEN="${tokenPart}"; $env:NORDVARD_URL="${origin}"; $env:LOCAL_PORT="${roomPort}"; node "$env:TEMP\\nordvard-relay-${roomSlug}.mjs"`;
+  };
+
+  const buildShellCmd = (roomSlug: string, roomPort: number, tokenValue?: string) => {
+    const tokenPart = tokenValue || 'DIN_NYCKEL';
+    const origin = (appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+    const agentUrl = `${origin}/api/localhost-hotel/rooms/${encodeURIComponent(roomSlug)}/agent.mjs`;
+    return `curl -fsSL "${agentUrl}" -o /tmp/nordvard-relay-${roomSlug}.mjs && NORDVARD_TOKEN="${tokenPart}" NORDVARD_URL="${origin}" LOCAL_PORT=${roomPort} node /tmp/nordvard-relay-${roomSlug}.mjs`;
   };
 
   const onlineCount = rooms.filter((r) => r.online).length;
@@ -432,8 +441,9 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                 <span className="font-mono">localhost:{revealed.port}</span>
               </h3>
               <p className="mt-1 text-xs text-slate-700">
-                Din hemliga nyckel visas bara en gång och sparas krypterat (hashat) på servern. Ladda
-                ner agenten och kör kommandot nedan i samma mapp.
+                Din hemliga nyckel visas bara en gång och sparas krypterat (hashat) på servern.
+                Klistra in ett av kommandona nedan direkt i terminalen — du behöver inte ladda ner
+                något i förväg.
               </p>
             </div>
             <button
@@ -473,24 +483,24 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
           <div className="space-y-2.5">
             <div>
               <div className="flex items-center justify-between mb-1">
-                <span className="text-xs font-medium text-slate-700">macOS / Linux</span>
+                <span className="text-xs font-medium text-slate-700">Windows (CMD)</span>
                 <button
                   type="button"
                   onClick={() =>
                     void copyText(
-                      buildShellCmd(revealed.slug, revealed.port, revealed.token),
-                      'cmd-sh',
-                      'Kommando kopierat!'
+                      buildCmdOneLiner(revealed.slug, revealed.port, revealed.token),
+                      'cmd-win',
+                      'CMD-kommando kopierat!'
                     )
                   }
                   className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
                 >
-                  {copiedKey === 'cmd-sh' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedKey === 'cmd-win' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                   Kopiera
                 </button>
               </div>
               <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
-                {buildShellCmd(revealed.slug, revealed.port, revealed.token)}
+                {buildCmdOneLiner(revealed.slug, revealed.port, revealed.token)}
               </pre>
             </div>
             <div>
@@ -513,6 +523,28 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
               </div>
               <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
                 {buildPowerShellCmd(revealed.slug, revealed.port, revealed.token)}
+              </pre>
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs font-medium text-slate-700">macOS / Linux</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      buildShellCmd(revealed.slug, revealed.port, revealed.token),
+                      'cmd-sh',
+                      'Kommando kopierat!'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                >
+                  {copiedKey === 'cmd-sh' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  Kopiera
+                </button>
+              </div>
+              <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
+                {buildShellCmd(revealed.slug, revealed.port, revealed.token)}
               </pre>
             </div>
           </div>
@@ -940,29 +972,128 @@ export function LocalhostHotelPanel({ appOrigin, onNotify }: LocalhostHotelPanel
                 )}
 
                 {isExpanded && (
-                  <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="pt-3 border-t border-slate-100 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-medium text-slate-700">
-                        Starta agenten mot localhost:{room.port}
+                        Koppla localhost:{room.port} direkt med ett kommando
                       </span>
                       <a
                         href={`/api/localhost-hotel/rooms/${encodeURIComponent(room.slug)}/agent.mjs`}
                         className="inline-flex items-center gap-1 text-xs font-medium text-[#1D4ED8] hover:underline"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        Ladda ner nordvard-relay-{room.slug}.mjs
+                        Ladda ner nordvard-relay-{room.slug}.mjs (valfritt)
                       </a>
                     </div>
-                    <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
-                      {buildShellCmd(
-                        room.slug,
-                        room.port,
-                        revealed?.slug === room.slug ? revealed.token : undefined
-                      )}
-                    </pre>
+                    <div className="space-y-2">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-medium text-slate-600">Windows (CMD)</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyText(
+                                buildCmdOneLiner(
+                                  room.slug,
+                                  room.port,
+                                  revealed?.slug === room.slug ? revealed.token : undefined
+                                ),
+                                `cmd-win-${room.slug}`,
+                                'CMD-kommando kopierat!'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                          >
+                            {copiedKey === `cmd-win-${room.slug}` ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            Kopiera
+                          </button>
+                        </div>
+                        <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
+                          {buildCmdOneLiner(
+                            room.slug,
+                            room.port,
+                            revealed?.slug === room.slug ? revealed.token : undefined
+                          )}
+                        </pre>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-medium text-slate-600">macOS / Linux</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyText(
+                                buildShellCmd(
+                                  room.slug,
+                                  room.port,
+                                  revealed?.slug === room.slug ? revealed.token : undefined
+                                ),
+                                `cmd-sh-${room.slug}`,
+                                'Kommando kopierat!'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                          >
+                            {copiedKey === `cmd-sh-${room.slug}` ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            Kopiera
+                          </button>
+                        </div>
+                        <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
+                          {buildShellCmd(
+                            room.slug,
+                            room.port,
+                            revealed?.slug === room.slug ? revealed.token : undefined
+                          )}
+                        </pre>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            Windows (PowerShell)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyText(
+                                buildPowerShellCmd(
+                                  room.slug,
+                                  room.port,
+                                  revealed?.slug === room.slug ? revealed.token : undefined
+                                ),
+                                `cmd-ps-${room.slug}`,
+                                'PowerShell-kommando kopierat!'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                          >
+                            {copiedKey === `cmd-ps-${room.slug}` ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            Kopiera
+                          </button>
+                        </div>
+                        <pre className="bg-slate-900 text-slate-100 rounded-lg px-3.5 py-2.5 text-xs font-mono overflow-x-auto">
+                          {buildPowerShellCmd(
+                            room.slug,
+                            room.port,
+                            revealed?.slug === room.slug ? revealed.token : undefined
+                          )}
+                        </pre>
+                      </div>
+                    </div>
                     <p className="text-xs text-slate-500">
-                      Har du glömt nyckeln? Klicka på <strong>Ny nyckel</strong> ovan så får du en ny
-                      direkt. Agenten kräver inga extra paket — bara Node.js 18+.
+                      Har du glömt nyckeln? Klicka på <strong>Ny nyckel</strong> ovan så fylls den
+                      in automatiskt i kommandot. Kräver bara Node.js 18+ (inga extra paket).
                     </p>
                   </div>
                 )}
