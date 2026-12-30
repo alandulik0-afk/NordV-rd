@@ -66,6 +66,7 @@ export interface TunnelRoute {
   slug: string;
   name: string;
   targetUrl: string;
+  siteSlug?: string;
   localhostRoomSlug?: string;
   description: string;
   enabled: boolean;
@@ -89,6 +90,12 @@ export interface Hosting247Deps {
   dataDir: string;
   getAppOrigin: () => string;
   hasLocalSite: (slug: string) => boolean;
+  serveHostedSite?: (
+    slug: string,
+    req: Request,
+    res: Response,
+    assetSubPath?: string
+  ) => Promise<boolean>;
   isLocalhostRoomOnline?: (
     slug: string
   ) => { online: boolean; port: number; lastLatencyMs: number | null } | null;
@@ -98,6 +105,18 @@ export interface Hosting247Deps {
     res: Response,
     subPath: string
   ) => Promise<boolean>;
+  createLocalhostRoom?: (input: {
+    slug: string;
+    name: string;
+    port: number;
+    description?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    room?: { slug: string; name: string; port: number; online: boolean };
+    token?: string;
+    existed?: boolean;
+  };
   getSqliteStatus?: () => {
     ready: boolean;
     engine: string;
@@ -897,6 +916,258 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): Ho
     res.json({ deleted: id });
   });
 
+  const extractHostedSiteSlug = (rawInput: unknown, req: Request): string | null => {
+    if (typeof rawInput !== 'string') return null;
+    const trimmed = rawInput.trim();
+    if (!trimmed) return null;
+
+    // Direct relative path: /s/meowis or s/meowis
+    const relMatch = trimmed.match(/^\/?s\/([a-z0-9][a-z0-9-]{0,61})(?:\/.*)?$/i);
+    if (relMatch?.[1]) {
+      const candidate = normalizeSlug(relMatch[1]);
+      return VALID_SLUG_RE.test(candidate) && !RESERVED_TUNNEL_SLUGS.has(candidate)
+        ? candidate
+        : null;
+    }
+
+    // Full URL pointing to /s/<slug> on this server, Render, or preview host
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+      const pathMatch = parsed.pathname.match(/^\/s\/([a-z0-9][a-z0-9-]{0,61})(?:\/.*)?$/i);
+      if (!pathMatch?.[1]) return null;
+      const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      let appHost = '';
+      try {
+        appHost = new URL(deps.getAppOrigin()).host.toLowerCase();
+      } catch {
+        appHost = '';
+      }
+      const urlHost = parsed.host.toLowerCase();
+      const candidate = normalizeSlug(pathMatch[1]);
+      if (
+        VALID_SLUG_RE.test(candidate) &&
+        !RESERVED_TUNNEL_SLUGS.has(candidate) &&
+        (urlHost === reqHost ||
+          urlHost === appHost ||
+          parsed.hostname.endsWith('.onrender.com') ||
+          parsed.hostname.endsWith('.run.app') ||
+          parsed.hostname === 'localhost' ||
+          parsed.hostname === '127.0.0.1' ||
+          deps.hasLocalSite(candidate))
+      ) {
+        return candidate;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  // ── Unified Connect Website -> Selected Services (Tunnel / 24/7 / Localhost) ─
+  app.post('/api/hosting247/connect-site', async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const explicitSiteSlug =
+      typeof req.body?.siteSlug === 'string' ? normalizeSlug(req.body.siteSlug) : '';
+    const customName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const preferredTunnelSlug =
+      typeof req.body?.tunnelSlug === 'string' ? normalizeSlug(req.body.tunnelSlug) : '';
+    const services = req.body?.services && typeof req.body.services === 'object' ? req.body.services : {};
+    const wantTunnel = Boolean(services.tunnel);
+    const want247 = Boolean(services.monitor247);
+    const wantLocalhost = Boolean(services.localhostHotel);
+    const privateTunnel = Boolean(services.privateTunnel);
+    const localhostPort = Number(req.body?.localhostPort || 3000);
+
+    if (!wantTunnel && !want247 && !wantLocalhost) {
+      res.status(400).json({ error: 'Välj minst en tjänst att koppla (t.ex. Tunnelhotellet eller 24/7-server).' });
+      return;
+    }
+
+    const detectedSiteSlug =
+      (explicitSiteSlug && VALID_SLUG_RE.test(explicitSiteSlug) ? explicitSiteSlug : null) ||
+      extractHostedSiteSlug(rawUrl, req);
+
+    let externalUrl: URL | null = null;
+    if (!detectedSiteSlug) {
+      externalUrl = parsePublicHttpUrl(rawUrl);
+      if (!externalUrl) {
+        res.status(400).json({
+          error:
+            'Ange en giltig webbsideslänk — t.ex. /s/ditt-namn, https://nordv-rd.onrender.com/s/ditt-namn eller https://minsida.se.',
+        });
+        return;
+      }
+      const resolved = await resolvePublicHost(externalUrl.hostname).catch(() => null);
+      if (!resolved) {
+        res.status(400).json({
+          error:
+            'Externa länkar måste vara publika domäner. För lokala portar (localhost:PORT), bocka i Localhost-hotell.',
+        });
+        return;
+      }
+    }
+
+    const baseSlug = normalizeSlug(
+      preferredTunnelSlug ||
+        detectedSiteSlug ||
+        customName ||
+        (externalUrl ? externalUrl.hostname.replace(/^www\./, '').split('.')[0] : '') ||
+        'sida'
+    );
+    const safeSlug =
+      baseSlug && VALID_SLUG_RE.test(baseSlug) && !RESERVED_TUNNEL_SLUGS.has(baseSlug)
+        ? baseSlug
+        : `sida-${crypto.randomBytes(2).toString('hex')}`;
+    const displayName =
+      customName ||
+      detectedSiteSlug ||
+      (externalUrl ? externalUrl.hostname : safeSlug);
+    const targetDisplayUrl = detectedSiteSlug
+      ? `${deps.getAppOrigin()}/s/${detectedSiteSlug}`
+      : externalUrl!.toString().replace(/\/$/, '');
+
+    const state = readState();
+    const now = new Date().toISOString();
+    let createdTunnel: TunnelRoute | null = null;
+    let createdMonitor: MonitorTarget | null = null;
+    let createdLocalhost: {
+      slug: string;
+      name: string;
+      port: number;
+      online: boolean;
+      token?: string;
+      existed?: boolean;
+    } | null = null;
+
+    if (wantTunnel) {
+      const existing = state.tunnels.find((t) =>
+        detectedSiteSlug
+          ? t.siteSlug === detectedSiteSlug || t.slug === safeSlug
+          : t.slug === safeSlug
+      );
+      if (existing) {
+        existing.name = displayName;
+        existing.targetUrl = targetDisplayUrl;
+        existing.siteSlug = detectedSiteSlug || undefined;
+        existing.description = detectedSiteSlug
+          ? `Direktkopplad till hostad NordVärd-sida /s/${detectedSiteSlug}`
+          : `Kopplad till ${targetDisplayUrl}`;
+        existing.enabled = true;
+        existing.isPrivate = privateTunnel;
+        if (privateTunnel && !existing.accessKey) {
+          existing.accessKey = crypto.randomBytes(16).toString('hex');
+        } else if (!privateTunnel) {
+          existing.accessKey = undefined;
+        }
+        existing.updatedAt = now;
+        createdTunnel = existing;
+      } else {
+        if (state.tunnels.length >= MAX_TUNNELS) {
+          res.status(400).json({ error: `Max ${MAX_TUNNELS} tunnlar tillåts.` });
+          return;
+        }
+        const tunnelRoute: TunnelRoute = {
+          slug: safeSlug,
+          name: displayName,
+          targetUrl: targetDisplayUrl,
+          siteSlug: detectedSiteSlug || undefined,
+          description: detectedSiteSlug
+            ? `Direktkopplad till hostad NordVärd-sida /s/${detectedSiteSlug}`
+            : `Kopplad till ${targetDisplayUrl}`,
+          enabled: true,
+          isPrivate: privateTunnel,
+          accessKey: privateTunnel ? crypto.randomBytes(16).toString('hex') : undefined,
+          createdAt: now,
+          updatedAt: now,
+          requestCount: 0,
+          lastRequestAt: null,
+          lastStatusCode: null,
+          lastLatencyMs: null,
+        };
+        state.tunnels.unshift(tunnelRoute);
+        createdTunnel = tunnelRoute;
+      }
+    }
+
+    if (want247) {
+      const existingMon = state.monitors.find((m) =>
+        detectedSiteSlug ? m.siteSlug === detectedSiteSlug : m.url === targetDisplayUrl
+      );
+      if (existingMon) {
+        existingMon.name = displayName;
+        existingMon.url = targetDisplayUrl;
+        existingMon.enabled = true;
+        existingMon.keepAlive = true;
+        createdMonitor = existingMon;
+      } else if (state.monitors.length < MAX_MONITORS) {
+        const monitor: MonitorTarget = {
+          id: `mon-${crypto.randomBytes(6).toString('hex')}`,
+          name: displayName,
+          url: targetDisplayUrl,
+          siteSlug: detectedSiteSlug || undefined,
+          intervalMinutes: 5,
+          enabled: true,
+          keepAlive: true,
+          createdAt: now,
+          lastCheckedAt: null,
+          lastStatus: 'pending',
+          lastStatusCode: null,
+          lastLatencyMs: null,
+          consecutiveFailures: 0,
+          totalChecks: 0,
+          totalOk: 0,
+          uptimePercent: 100,
+          avgLatencyMs: 0,
+          checks: [],
+        };
+        state.monitors.unshift(monitor);
+        createdMonitor = monitor;
+      }
+    }
+
+    writeState(state);
+    if (createdMonitor) {
+      const monId = createdMonitor.id;
+      setImmediate(() => {
+        void runMonitorCheck(monId);
+      });
+    }
+
+    if (wantLocalhost && deps.createLocalhostRoom) {
+      const validPort =
+        Number.isInteger(localhostPort) && localhostPort >= 1 && localhostPort <= 65535
+          ? localhostPort
+          : 3000;
+      const roomRes = deps.createLocalhostRoom({
+        slug: safeSlug,
+        name: displayName,
+        port: validPort,
+        description: detectedSiteSlug
+          ? `Relay för /s/${detectedSiteSlug}`
+          : `Relay för ${targetDisplayUrl}`,
+      });
+      if (roomRes.ok && roomRes.room) {
+        createdLocalhost = {
+          ...roomRes.room,
+          token: roomRes.token,
+          existed: roomRes.existed,
+        };
+      }
+    }
+
+    res.status(201).json({
+      ok: true,
+      targetUrl: targetDisplayUrl,
+      detectedSiteSlug,
+      tunnel: createdTunnel ? readPublicTunnelView(createdTunnel) : null,
+      monitor: createdMonitor,
+      localhostRoom: createdLocalhost,
+    });
+  });
+
   // ── Tunnelhotell CRUD ─────────────────────────────────────────────────────
   app.post('/api/tunnels', async (req: Request, res: Response) => {
     const { name, slug: rawSlug, targetUrl, description, isPrivate } = req.body ?? {};
@@ -907,20 +1178,30 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): Ho
       });
       return;
     }
-    const parsed = parsePublicHttpUrl(targetUrl);
-    if (!parsed) {
-      res.status(400).json({
-        error: 'Ange en giltig publik mål-URL (t.ex. https://demo.trycloudflare.com eller https://minsida.se).',
-      });
-      return;
-    }
-    const resolved = await resolvePublicHost(parsed.hostname).catch(() => null);
-    if (!resolved) {
-      res.status(400).json({
-        error:
-          'Mål-URL måste vara en publik domän (t.ex. från Cloudflare Tunnel, ngrok, Render eller egen domän). Lokala adresser som localhost når inte molnservern direkt.',
-      });
-      return;
+
+    // Allow directly linking a NordVärd-hosted site (/s/slug or full URL to /s/slug)
+    const hostedSiteSlug = extractHostedSiteSlug(targetUrl, req);
+    let finalTargetUrl = '';
+    if (hostedSiteSlug) {
+      finalTargetUrl = `${deps.getAppOrigin()}/s/${hostedSiteSlug}`;
+    } else {
+      const parsed = parsePublicHttpUrl(targetUrl);
+      if (!parsed) {
+        res.status(400).json({
+          error:
+            'Ange en giltig mål-URL (t.ex. /s/ditt-namn, https://demo.trycloudflare.com eller https://minsida.se).',
+        });
+        return;
+      }
+      const resolved = await resolvePublicHost(parsed.hostname).catch(() => null);
+      if (!resolved) {
+        res.status(400).json({
+          error:
+            'Mål-URL måste vara en publik domän eller en NordVärd-sida (/s/ditt-namn). Lokala adresser som localhost kopplas via Localhost-hotell.',
+        });
+        return;
+      }
+      finalTargetUrl = parsed.toString().replace(/\/$/, '');
     }
 
     const state = readState();
@@ -939,10 +1220,15 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): Ho
     const privateFlag = Boolean(isPrivate);
     const tunnel: TunnelRoute = {
       slug,
-      name: (typeof name === 'string' && name.trim() ? name.trim() : slug).slice(0, 80),
-      targetUrl: parsed.toString().replace(/\/$/, ''),
+      name: (typeof name === 'string' && name.trim() ? name.trim() : hostedSiteSlug || slug).slice(0, 80),
+      targetUrl: finalTargetUrl,
+      siteSlug: hostedSiteSlug || undefined,
       description:
-        typeof description === 'string' ? description.trim().slice(0, 200) : '',
+        typeof description === 'string' && description.trim()
+          ? description.trim().slice(0, 200)
+          : hostedSiteSlug
+            ? `Direktkopplad till hostad NordVärd-sida /s/${hostedSiteSlug}`
+            : '',
       enabled: true,
       isPrivate: privateFlag,
       accessKey: privateFlag ? crypto.randomBytes(16).toString('hex') : undefined,
@@ -1087,6 +1373,42 @@ export function registerHosting247Routes(app: Express, deps: Hosting247Deps): Ho
           );
         return;
       }
+    }
+
+    if (tunnel.siteSlug && deps.serveHostedSite) {
+      const prefix = `/t/${slug}`;
+      const rawSuffix = req.path.startsWith(prefix) ? req.path.slice(prefix.length) : '';
+      const cleanSub = rawSuffix.replace(/^\/+/, '');
+      const startSite = Date.now();
+      const served = await deps.serveHostedSite(
+        tunnel.siteSlug,
+        req,
+        res,
+        cleanSub || undefined
+      );
+      const nextState = readState();
+      const rec = nextState.tunnels.find((t) => t.slug === slug);
+      if (rec) {
+        rec.requestCount = (rec.requestCount || 0) + 1;
+        rec.lastRequestAt = new Date().toISOString();
+        rec.lastLatencyMs = Math.max(1, Date.now() - startSite);
+        rec.lastStatusCode = served ? res.statusCode : 404;
+        rec.lastError = served ? undefined : `Sidan /s/${tunnel.siteSlug} hittades inte.`;
+        writeState(nextState);
+      }
+      if (!served && !res.headersSent) {
+        res
+          .status(404)
+          .type('html')
+          .send(
+            buildErrorPage(
+              404,
+              'Hostad sida hittades inte',
+              `Tunneln /t/${slug} pekar på NordVärd-sidan /s/${tunnel.siteSlug}, men den sidan eller filen hittades inte.`
+            )
+          );
+      }
+      return;
     }
 
     if (tunnel.localhostRoomSlug && deps.forwardToLocalhostRoom) {

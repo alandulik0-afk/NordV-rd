@@ -4,6 +4,8 @@ import path from 'path';
 
 export interface ServerBackupDeps {
   dataDir: string;
+  dataDirDisplay?: string;
+  dataDirWritable?: boolean;
   customDataDir: boolean;
   exportSqliteItems: () => Array<{ namespace: string; key: string; value: string; updatedAt: string }>;
   mergeSqliteItems: (
@@ -143,9 +145,20 @@ export function registerBackupRoutes(app: Express, deps: ServerBackupDeps): void
     }
     res.json({
       persistentEnvSet: deps.customDataDir,
+      dataDirDisplay: deps.dataDirDisplay || (deps.customDataDir ? 'DATA_DIR' : './data'),
+      dataDirWritable: deps.dataDirWritable !== false,
       storageLabel: deps.customDataDir
-        ? 'Permanent disk konfigurerad (DATA_DIR)'
-        : 'Lokal lagring (./data) — montera disk på Render för att spara vid omdeploy',
+        ? `Permanent DATA_DIR aktiv (${deps.dataDirDisplay || 'anpassad mapp'})`
+        : 'Aktiv DATA_DIR: ./data — sätt miljövariabeln DATA_DIR för egen permanent mapp (t.ex. /var/data)',
+      storedItems: [
+        'sites.json',
+        'site-assets/',
+        'hosting247.json',
+        'localhost-hotel.json',
+        'nordvard.sqlite',
+        'videos/',
+        'backups/',
+      ],
       backupExists: Boolean(backupUpdatedAt),
       backupUpdatedAt,
       counts: {

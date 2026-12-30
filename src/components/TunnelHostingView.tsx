@@ -34,6 +34,7 @@ import { ServerSqliteTab } from './ServerSqliteTab';
 import { CloudflareTokenConnector } from './CloudflareTokenConnector';
 import { ServiceStartCommands } from './ServiceStartCommands';
 import { LocalhostHotelPanel } from './LocalhostHotelPanel';
+import { SiteServicesConnector } from './SiteServicesConnector';
 
 export type HostingSubTab = 'always-on' | 'tunnels' | 'localhost' | 'vpn' | 'server';
 
@@ -1089,6 +1090,13 @@ GITHUB_CLIENT_SECRET=""`;
       {/* ── SUB-TAB 2: Tunnelhotell ─────────────────────────────────────────── */}
       {subTab === 'tunnels' && (
         <div className="space-y-8">
+          <SiteServicesConnector
+            sites={sites}
+            appOrigin={appOrigin}
+            onNotify={onNotify}
+            onConnected={() => void loadState()}
+          />
+
           <CloudflareTokenConnector
             onNotify={onNotify}
             onPortChange={(p) => setLocalPort(p)}
@@ -1154,14 +1162,14 @@ GITHUB_CLIENT_SECRET=""`;
 
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">
-                  Mål-URL (publik https:// eller http://-adress)
+                  Mål-URL (din NordVärd-sida <span className="font-mono">/s/namn</span> eller publik URL)
                 </label>
                 <input
                   type="text"
                   required
                   value={tunnelTarget}
                   onChange={(e) => setTunnelTarget(e.target.value)}
-                  placeholder="https://ditt-projekt.trycloudflare.com eller https://example.com"
+                  placeholder="/s/ditt-namn eller https://ditt-projekt.trycloudflare.com"
                   className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
                 />
               </div>
@@ -1271,7 +1279,9 @@ GITHUB_CLIENT_SECRET=""`;
                             <ExternalLink className="w-3 h-3" />
                           </a>
                           <span className="text-slate-400">→</span>
-                          <span className="truncate max-w-[380px] text-slate-500">{t.targetUrl}</span>
+                          <span className="truncate max-w-[380px] text-slate-500">
+                            {t.siteSlug ? `/s/${t.siteSlug} (hostad här)` : t.targetUrl}
+                          </span>
                         </div>
                         {t.description && (
                           <p className="mt-1.5 text-xs text-slate-600">{t.description}</p>

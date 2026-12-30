@@ -115,6 +115,8 @@ export interface TunnelRoute {
   slug: string;
   name: string;
   targetUrl: string;
+  siteSlug?: string;
+  localhostRoomSlug?: string;
   description: string;
   enabled: boolean;
   isPrivate: boolean;

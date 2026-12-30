@@ -77,7 +77,10 @@ export function ServerSqliteTab({
   const [error, setError] = useState<string | null>(null);
   const [storageInfo, setStorageInfo] = useState<{
     persistentEnvSet: boolean;
+    dataDirDisplay?: string;
+    dataDirWritable?: boolean;
     storageLabel: string;
+    storedItems?: string[];
     backupExists: boolean;
     backupUpdatedAt: string | null;
     counts: {
@@ -438,6 +441,36 @@ export function ServerSqliteTab({
               <span>{storageInfo.counts.sqliteItems} SQLite-poster</span>
             </div>
           )}
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-800">
+                Aktiv <span className="font-mono">DATA_DIR</span>:{' '}
+                <span className="font-mono text-[#1D4ED8]">
+                  {storageInfo?.dataDirDisplay || './data'}
+                </span>
+              </div>
+              <span className="text-[11px] text-emerald-700 font-medium">
+                {storageInfo?.persistentEnvSet ? 'Egen permanent mapp' : 'Standardmapp (fungerar för alla)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600">
+              Alla tjänster använder samma <span className="font-mono">DATA_DIR</span>:{' '}
+              <span className="font-mono text-slate-700">
+                {(storageInfo?.storedItems || [
+                  'sites.json',
+                  'site-assets/',
+                  'hosting247.json',
+                  'localhost-hotel.json',
+                  'nordvard.sqlite',
+                  'videos/',
+                  'backups/',
+                ]).join(' · ')}
+              </span>
+              . Vill du peka till en egen mapp på din server, Docker eller Render? Sätt miljövariabeln{' '}
+              <span className="font-mono text-slate-800">DATA_DIR=/var/data</span> (absolut eller
+              relativ sökväg fungerar).
+            </p>
+          </div>
           <p>
             Du behöver <strong>ingen Persistent Disk</strong> på Render. När du är inloggad sparas
             alla sidor, tunnlar, 24/7-övervakningar, localhost-rum (med hashade agentnycklar — inga

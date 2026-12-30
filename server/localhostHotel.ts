@@ -519,6 +519,18 @@ export function registerLocalhostHotelRoutes(
   stop: () => void;
   isRoomOnline: (slug: string) => { online: boolean; port: number; lastLatencyMs: number | null } | null;
   forwardToRoom: (slug: string, req: Request, res: Response, subPath: string) => Promise<boolean>;
+  createOrGetRoom: (input: {
+    slug: string;
+    name: string;
+    port: number;
+    description?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    room?: PublicLocalhostRoom;
+    token?: string;
+    existed?: boolean;
+  };
 } {
   const storeFile = path.resolve(dataDir, 'localhost-hotel.json');
   const queueBySlug = new Map<string, QueuedRelayJob[]>();
@@ -1227,6 +1239,51 @@ export function registerLocalhostHotelRoutes(
     void handleRelayRequest(req, res);
   });
 
+  const createOrGetRoom = (input: {
+    slug: string;
+    name: string;
+    port: number;
+    description?: string;
+  }) => {
+    const slug = normalizeSlug(input.slug || input.name);
+    const port = parsePort(input.port) ?? 3000;
+    if (!slug || !VALID_SLUG_RE.test(slug) || RESERVED_SLUGS.has(slug)) {
+      return { ok: false, error: 'Ogiltig adress för localhost-rum.' };
+    }
+    const rooms = readRooms();
+    const existing = rooms.find((r) => r.slug === slug);
+    if (existing) {
+      return { ok: true, room: toPublicRoom(existing), existed: true };
+    }
+    if (rooms.length >= MAX_ROOMS) {
+      return { ok: false, error: `Max ${MAX_ROOMS} localhost-rum tillåts.` };
+    }
+    const rawToken = `nv_${crypto.randomBytes(24).toString('base64url')}`;
+    const now = new Date().toISOString();
+    const room: StoredRoom = {
+      slug,
+      name: (input.name || slug).trim().slice(0, 80),
+      description: (input.description || '').trim().slice(0, 220),
+      port,
+      tokenHash: sha256Hex(rawToken),
+      tokenHint: `••••${rawToken.slice(-4)}`,
+      createdAt: now,
+      updatedAt: now,
+      lastSeenAt: null,
+      lastStatusCode: null,
+      lastLatencyMs: null,
+      requestsHandled: 0,
+      tunnelSlug: null,
+      monitorId: null,
+      cloudflareLinked: false,
+      cloudflarePort: null,
+    };
+    rooms.unshift(room);
+    writeRooms(rooms);
+    options.onEvent?.('localhost_room_created', `Skapade localhost-rum /l/${slug} (port ${port})`);
+    return { ok: true, room: toPublicRoom(room), token: rawToken, existed: false };
+  };
+
   return {
     stop: () => {
       for (const slug of Array.from(pollersBySlug.keys())) {
@@ -1235,5 +1292,6 @@ export function registerLocalhostHotelRoutes(
     },
     isRoomOnline,
     forwardToRoom,
+    createOrGetRoom,
   };
 }

@@ -35,10 +35,50 @@ import { registerBackupRoutes } from './server/backup.ts';
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Data storage anchored inside workspace ./data (or persistent DATA_DIR env on Render/Docker)
+// Data storage anchored in DATA_DIR (absolute or safe relative path) or workspace ./data.
+// Every subsystem (sites, site-assets, videos, SQLite, 24/7, tunnels, localhost hotel, Cloudflare, backups) uses DATA_DIR.
 const RAW_DATA_DIR = (process.env.DATA_DIR || '').trim();
-const CUSTOM_DATA_DIR = Boolean(RAW_DATA_DIR && path.isAbsolute(RAW_DATA_DIR));
-const DATA_DIR = CUSTOM_DATA_DIR ? path.resolve(RAW_DATA_DIR) : path.resolve(process.cwd(), 'data');
+const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
+
+function resolveSafeDataDir(raw: string): { dir: string; custom: boolean; writable: boolean; label: string } {
+  let candidate = DEFAULT_DATA_DIR;
+  let custom = false;
+  if (raw) {
+    if (path.isAbsolute(raw)) {
+      candidate = path.resolve(raw);
+      custom = candidate !== DEFAULT_DATA_DIR;
+    } else {
+      const rel = path.resolve(process.cwd(), raw);
+      if (rel === process.cwd() || rel.startsWith(process.cwd() + path.sep)) {
+        candidate = rel;
+        custom = candidate !== DEFAULT_DATA_DIR;
+      }
+    }
+  }
+  try {
+    fs.mkdirSync(candidate, { recursive: true });
+    fs.accessSync(candidate, fs.constants.W_OK);
+    return {
+      dir: candidate,
+      custom,
+      writable: true,
+      label: custom ? path.basename(candidate) || candidate : './data',
+    };
+  } catch {
+    fs.mkdirSync(DEFAULT_DATA_DIR, { recursive: true });
+    return {
+      dir: DEFAULT_DATA_DIR,
+      custom: false,
+      writable: true,
+      label: './data',
+    };
+  }
+}
+
+const DATA_DIR_INFO = resolveSafeDataDir(RAW_DATA_DIR);
+const CUSTOM_DATA_DIR = DATA_DIR_INFO.custom;
+const DATA_DIR = DATA_DIR_INFO.dir;
+const DATA_DIR_DISPLAY = CUSTOM_DATA_DIR ? RAW_DATA_DIR : './data';
 const VIDEOS_DIR = path.resolve(DATA_DIR, 'videos');
 const SITE_ASSETS_DIR = path.resolve(DATA_DIR, 'site-assets');
 const SITES_FILE = path.resolve(DATA_DIR, 'sites.json');
@@ -2693,15 +2733,64 @@ async function startServer() {
   // ── Built-in SQLite Persistent Store (node:sqlite, WAL mode) ─────────────
   const sqliteStore = registerSqliteRoutes(app, DATA_DIR, createSqliteStore(DATA_DIR));
 
+  // ── Helper: serve a NordVärd-hosted site (/s/:slug or asset) inside /t/:tunnel ─
+  const serveHostedSiteDirect = async (
+    rawSlug: string,
+    req: Request,
+    res: Response,
+    assetSubPath?: string
+  ): Promise<boolean> => {
+    const slug = normalizeSlug(rawSlug);
+    if (!VALID_SLUG_RE.test(slug)) return false;
+    if (assetSubPath) {
+      const target = resolveSiteAssetFile(slug, assetSubPath);
+      if (!target) return false;
+      try {
+        const stat = fs.statSync(target.filePath);
+        if (!stat.isFile()) return false;
+        res.setHeader('Content-Type', target.mime);
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.sendFile(target.filePath);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    const rewriteIfAssets = (html: string) =>
+      rewriteSiteAssetPathsInHtml(html, slug, (rel) => hasSiteAsset(slug, rel));
+
+    const localSite = readSites().find((s) => s.slug === slug);
+    if (localSite) {
+      sendSandboxedSiteHtml(res, rewriteIfAssets(localSite.html));
+      return true;
+    }
+
+    const cloudHtml = await fetchPublicFirestoreSiteHtml(slug, req.query.refresh === '1');
+    if (cloudHtml) {
+      sendSandboxedSiteHtml(res, rewriteIfAssets(cloudHtml), 30);
+      return true;
+    }
+    return false;
+  };
+
   // ── 24/7 Webbhotell & Tunnelhotell Routes ─────────────────────────────────
   let localhostHotelRef: ReturnType<typeof registerLocalhostHotelRoutes> | null = null;
   const hosting247 = registerHosting247Routes(app, {
     dataDir: DATA_DIR,
     getAppOrigin: getAppUrl,
     hasLocalSite: (slug) => readSites().some((s) => s.slug === slug),
+    serveHostedSite: serveHostedSiteDirect,
     isLocalhostRoomOnline: (slug) => localhostHotelRef?.isRoomOnline(slug) ?? null,
     forwardToLocalhostRoom: async (slug, req, res, subPath) =>
       localhostHotelRef ? localhostHotelRef.forwardToRoom(slug, req, res, subPath) : false,
+    createLocalhostRoom: (input) =>
+      localhostHotelRef
+        ? localhostHotelRef.createOrGetRoom(input)
+        : { ok: false, error: 'Localhost-hotell är inte redo.' },
     getSqliteStatus: () => sqliteStore.getStatus(),
   });
 
@@ -2733,6 +2822,8 @@ async function startServer() {
   // ── Full Server Backup & Restore (non-destructive merge) ──────────────────
   registerBackupRoutes(app, {
     dataDir: DATA_DIR,
+    dataDirDisplay: DATA_DIR_DISPLAY,
+    dataDirWritable: DATA_DIR_INFO.writable,
     customDataDir: CUSTOM_DATA_DIR,
     exportSqliteItems: () => sqliteStore.exportKvItems(),
     mergeSqliteItems: (items) => sqliteStore.mergeKvItems(items),
